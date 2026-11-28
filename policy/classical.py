@@ -30,6 +30,13 @@ FIX = __import__("json").loads((Path(__file__).parent / "rcmodel/assets/fixture_
 MM = 0.001
 W, H = 640, 360
 VMAX = 0.045
+FLANGE_VMAX = 0.40        # m/s; the sim protective-stops above 0.6 m/s at tool0 (contestants/SAFETY.md)
+CONTROL_DT = 0.05
+# safety box on UR joint origins, base frame (SAFETY.md): (axis, bound, +1 lower / -1 upper), with margin
+BOX = [(2, -0.18, 1), (1, 0.43, -1), (1, -0.58, 1), (0, -0.48, 1), (0, 0.93, -1)]
+J1_RANGE = (HOME_Q[0] - math.radians(88.0), HOME_Q[0] + math.radians(88.0))
+J3_RANGE = (math.radians(-158.0), math.radians(-32.0))
+BOX_BODIES = ("shoulder_link", "upper_arm_link", "forearm_link", "wrist_1_link", "wrist_2_link", "wrist_3_link", "tool0")
 # 2F-140: pad half-separation -> pad centre depth below gripperframe, and gripper command
 PAD_Y = np.array([0.0036, 0.0092, 0.0249, 0.0402, 0.0545, 0.0675])
 PAD_Z = np.array([0.1056, 0.1054, 0.1032, 0.0984, 0.0912, 0.0819])
@@ -130,8 +137,20 @@ class Planner:
         spec = embodiment.robot_spec()
         self.m = spec.compile(); self.d = mujoco.MjData(self.m)
         self.site = self.m.site(embodiment.GRIPPERFRAME).id
+        self.box_ids = np.array([self.m.body(b).id for b in BOX_BODIES]); self.tool0 = self.m.body("tool0").id
         self.lo = np.array([-2 * math.pi] * 6); self.hi = -self.lo
         self.lo[2], self.hi[2] = -2.7925, 2.7925
+
+    def safe(self, q) -> bool:
+        if not (J1_RANGE[0] <= q[0] <= J1_RANGE[1] and J3_RANGE[0] <= q[2] <= J3_RANGE[1]):
+            return False
+        self.d.qpos[:6] = q; mujoco.mj_kinematics(self.m, self.d)
+        pts = self.d.xpos[self.box_ids]
+        return all(sign * (pts[:, ax] - b).min() >= 0 for ax, b, sign in BOX)
+
+    def flange(self, q):
+        self.d.qpos[:6] = q; mujoco.mj_kinematics(self.m, self.d)
+        return self.d.xpos[self.tool0].copy()
 
     def fk(self, q):
         self.d.qpos[:6] = q; mujoco.mj_kinematics(self.m, self.d)
@@ -168,7 +187,10 @@ class Script:
             self.step(np.zeros(6))
 
     def move(self, qg):
-        dq = qg - self.q; n = max(1, int(np.ceil(np.abs(dq).max() / VMAX)))
+        dq = qg - self.q
+        pts = [self.P.flange(self.q + t * dq) for t in np.linspace(0, 1, 9)]
+        length = sum(np.linalg.norm(b - a) for a, b in zip(pts, pts[1:]))
+        n = max(1, int(np.ceil(np.abs(dq).max() / VMAX)), int(np.ceil(length / (FLANGE_VMAX * CONTROL_DT))))
         for _ in range(n):
             self.step(dq / n)
 
@@ -179,6 +201,8 @@ class Script:
         q, ok = self.P.ik(self.q, np.asarray(pos) - R[:, 2] * self.L, R)
         if not ok:
             raise RuntimeError("ik")
+        if not self.P.safe(q):
+            raise RuntimeError("safety box / joint range")
         self.move(q)
 
     def line(self, pos, R, n=4):
