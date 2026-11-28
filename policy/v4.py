@@ -1,13 +1,14 @@
 """submission_v3: wrist-survey perception -> perceived digital twin (vendored engine) -> rcskills in imagination
 -> recorded joint deltas streamed in 16-action chunks. Falls back to the v2 script if the twin cannot plan."""
 from __future__ import annotations
-import math, re, traceback
+import math, re, time, traceback
 import numpy as np
 import cv2
 from .classical import ClassicalPolicyV2, decode, FIX_TOP_LOCAL, FIX_TOP_BIAS
 from .rcmodel import cell
 from . import wristvision as wv
 from .parse import parse
+from .rcparse.api import parse as rc_parse, resolve as rc_resolve
 
 BOLTS = ("bolt_m16x50", "bolt_m24x70", "bolt_m30x100")
 NUTS = ("nut_m24", "nut_m30", "nut_m36")
@@ -163,6 +164,34 @@ def map_goals(spec, hyps):
     return goals
 
 
+def resolve_goals(text, hyps, fixture, legacy):
+    """New parser (rcparse) grounded on perceived parts; missing slots fall back to the legacy mapping."""
+    try:
+        from .twin.rc_twin.tasks.fixture import FixturePose, seats_for, FIXTURE_SPEC
+        spec = rc_parse(text)
+        dets = [dict(id=h["id"], kind=h["kind"].split("_")[0], size=f"M{_size(h['kind'])}",
+                     xy=tuple(float(v) for v in h["xy"]), state=h["state"]) for h in hyps]
+        seats = seats_for(FIXTURE_SPEC, FixturePose(*fixture))
+        scene = dict(tray_xy=tuple(seats["tray"].xy), fixture_xy=tuple(fixture[:2]),
+                     seats={k: tuple(v.xy) for k, v in seats.items() if k != "tray"})
+        goals, info = rc_resolve(spec, dets, scene)
+        out = []
+        for i, (g, sg) in enumerate(zip(goals, spec["goals"])):
+            d = {k: v for k, v in dict(part=g.part, seat=g.seat, on=g.on, pose=g.pose).items() if v}
+            lg = legacy[i] if i < len(legacy) else {}
+            for k in ("part", "seat", "on"):
+                want = k == "part" or (k in sg) or (k == "on" and "on" in lg)
+                if want and k not in d and k in lg:
+                    d[k] = lg[k]
+            if "part" in d and ("seat" in d or "on" in d):
+                out.append(d)
+        print(f"[v4] rcparse {spec.get('source')} goals={out} info={info}", flush=True)
+        return out or legacy
+    except Exception:
+        traceback.print_exc()
+        return legacy
+
+
 class ClassicalPolicyV4(ClassicalPolicyV2):
     calib = False
 
@@ -197,7 +226,7 @@ class ClassicalPolicyV4(ClassicalPolicyV2):
             from .twin_plan import build_twin, imagine
             spec = parse(obs.get("instruction", ""))
             hyps = reinterpret(spec, hyps)
-            goals = map_goals(spec, hyps)
+            goals = resolve_goals(obs.get("instruction", ""), hyps, fixture, map_goals(spec, hyps))
             if not goals:
                 raise RuntimeError("no goals mapped")
             hyps = select(hyps, goals)
@@ -223,3 +252,159 @@ class ClassicalPolicyV4(ClassicalPolicyV2):
         out = super().act(obs)
         self._next_step = int(obs["step"]) + (len(out["actions"]) if out["type"] == "action_chunk" else 1)
         return out
+
+
+def on_table(h, fixture):
+    """Part still on the table (not in the tray/bore/pocket): blob centre outside the fixture footprint."""
+    d, _ = fixture_distance(h["xy"], fixture)
+    return d > 0.005 or h["state"] == "leaning"
+
+
+NET_STATE = {"flat": "lying", "head_up": "standing"}
+
+
+def net_hyps(obs):
+    """Option C net (policy.perception) -> v4 hypotheses; None when the weights/torch are unavailable."""
+    from .perception import estimate
+    im = obs["images"]
+    E = estimate(im["wrist"], obs["proprio"]["joint_pos"], im.get("left"), im.get("right"))
+    if E["fixture"] is None:
+        return None
+    hyps = []
+    for p in E["parts"]:
+        if p.get("seat"):
+            continue
+        st = NET_STATE.get(p["state"], p["state"]); y = p["yaw"]
+        d = np.asarray(p.get("dir", (math.cos(y), math.sin(y))), float)
+        if st == "leaning":
+            d = -d
+        hyps.append(dict(id=f"p{len(hyps)}", kind=p["kind"], state=st, xy=np.asarray(p["xy"], float), dir=d, yaw=y,
+                         blob=dict(area=1000.0 * p["conf"], conf=p["conf"], z=p["z"])))
+    return E["fixture"], hyps, E["ms"]
+
+
+class ClassicalPolicyV4R(ClassicalPolicyV4):
+    """submission_v4 with replay-and-retry: run one goal in the twin, execute it on the robot, return to the
+    wrist survey pose, re-perceive; a goal whose part is still on the table is re-planned from the new view."""
+    MAX_TRIES = 3
+    ACT_BUDGET_S = 48.0
+
+    def load(self):
+        super().load(); self._cur = None; self.use_net = False
+        try:
+            import os, torch  # noqa: F401
+            wd = os.environ.get("RC_WEIGHTS_DIR", "/weights")
+            self.use_net = os.path.isfile(os.path.join(wd, "perception", "net.pt")) and not os.environ.get("RC_NO_NET")
+        except Exception as e:
+            print(f"[v4r] net perception unavailable: {e}", flush=True)
+        if self.use_net:   # tool turned 180 deg at the survey point: the offset wrist camera sees far more
+            from .classical import Script, down_frame, SURVEY_TCP, HOME_Q
+            q, ok = self.planner.ik(HOME_Q, SURVEY_TCP, down_frame(np.array([0, 1.0, 0])))
+            if ok:
+                S = Script(self.planner); S.move(q); S.hold(8)
+                self.survey = S.actions; self.survey_q = S.q.copy()
+        print(f"[v4r] loaded, net perception {self.use_net}, survey steps {len(self.survey)}", flush=True)
+
+    def perceive(self, obs):
+        if getattr(self, "use_net", False):
+            try:
+                out = net_hyps(obs)
+                if out is not None:
+                    fixture, hyps, ms = out
+                    print(f"[v4r] net {ms:.0f} ms fixture {np.round(fixture, 4)} parts "
+                          f"{[(h['kind'], h['state'], np.round(h['xy'], 3).tolist()) for h in hyps]}", flush=True)
+                    return tuple(fixture), hyps
+            except Exception:
+                traceback.print_exc()
+        return super().perceive(obs)
+
+    def _reset(self, ep):
+        self._cur = ep; self.queue = []; self.finished = False; self.tracks = None
+        self.fix0 = None; self.t_act = 0.0; self.rounds = []
+        from .classical import HOME_Q
+        self.q_cmd = np.array(HOME_Q, float)   # the controller's commanded target: HOME + all deltas sent
+
+    def wants_image(self):
+        return getattr(self, "_next_step", 0) >= len(self.survey) and not self.queue and not self.finished
+
+    def _find(self, hyps, kind, xy, used):
+        c = [h for h in hyps if h["kind"] == kind and h["id"] not in used]
+        if not c:
+            return None
+        return min(c, key=lambda h: float(np.linalg.norm(np.asarray(h["xy"]) - xy)) if xy is not None else 0.0)
+
+    def next_round(self, obs, step):
+        from .twin_plan import build_twin, imagine_goal
+        remaining = 1200 - step
+        fixture, hyps = self.perceive(obs)
+        first = self.tracks is None
+        if first:
+            self.fix0 = fixture
+            spec = parse(obs.get("instruction", ""))
+            hyps = reinterpret(spec, hyps); self.spec = spec
+            goals = resolve_goals(obs.get("instruction", ""), hyps, fixture, map_goals(spec, hyps))
+            base = {g["on"] for g in goals if g.get("on")}
+            goals = sorted(goals, key=lambda g: 0 if g["part"] in base else 1)
+            byid = {h["id"]: h for h in hyps}
+            self.tracks = [dict(goal=g, kind=byid[g["part"]]["kind"], xy=np.asarray(byid[g["part"]]["xy"]),
+                                on_kind=byid[g["on"]]["kind"] if g.get("on") in byid else None,
+                                tries=0, done=False) for g in goals if g["part"] in byid]
+        else:
+            fixture = self.fix0; hyps = reinterpret(self.spec, hyps)
+        table = [h for h in hyps if on_table(h, fixture)]
+        q = self.q_cmd.copy()   # plan from the commanded target (deltas accumulate on it, not on joint_pos)
+        for tr in self.tracks:
+            if tr["done"]:
+                continue
+            h = byid[tr["goal"]["part"]] if first else self._find(table, tr["kind"], tr["xy"], ())
+            if h is None:
+                tr["done"] = True; self.rounds.append(("done", tr["kind"])); continue
+            if tr["tries"] >= self.MAX_TRIES or remaining < 150 or self.t_act > self.ACT_BUDGET_S:
+                tr["done"] = True; self.rounds.append(("give_up", tr["kind"])); continue
+            g = {k: v for k, v in tr["goal"].items() if k in ("seat", "pose")}; g["part"] = h["id"]
+            if tr["on_kind"]:
+                o = byid.get(tr["goal"]["on"]) if first else self._find(table, tr["on_kind"], None, (h["id"],))
+                if o is not None:
+                    g["on"] = o["id"]
+                elif "seat" not in g:
+                    continue
+            tr["tries"] += 1; tr["xy"] = np.asarray(h["xy"])
+            try:
+                sel = select(table if not first else hyps, [g])
+                env = build_twin(sel, [g], fixture, q)
+                budget = max(5.0, min(25.0, self.ACT_BUDGET_S - self.t_act - 5.0))
+                rec, info = imagine_goal(env, self.survey_q, remaining - 20, budget_s=budget)
+            except Exception:
+                traceback.print_exc(); rec, info = [], dict(err="twin build")
+            self.rounds.append((tr["kind"], tr["tries"], {k: info.get(k) for k in ("success", "steps", "err", "wall")}))
+            print(f"[v4r] step {step} goal {g} try {tr['tries']} -> {self.rounds[-1][2]}", flush=True)
+            if rec and not info.get("stop") and (info.get("success") or info.get("err") is None):
+                return rec
+            if first:   # twin cannot plan the first goal: whole-episode v4/v2 fallback, open loop
+                self.finished = True
+                return ClassicalPolicyV4.plan(self, obs)
+        self.finished = True
+        return [(np.zeros(6), 1.0)] * 10
+
+    def act(self, obs):
+        ep, step = str(obs["episode_id"]), int(obs["step"])
+        if ep != self._cur:
+            self._reset(ep)
+        t0 = time.time(); n = len(self.survey)
+        if step < n:
+            acts = self.survey[step:min(step + 16, n)]
+        else:
+            if not self.queue and not self.finished:
+                try:
+                    self.queue = list(self.next_round(obs, step))
+                except Exception:
+                    traceback.print_exc(); self.finished = True; self.queue = []
+            acts = self.queue[:16]; self.queue = self.queue[16:]
+        self._next_step = step + max(1, len(acts))
+        for dq, _ in acts:
+            self.q_cmd += np.clip(np.asarray(dq, float), -0.05, 0.05)
+        self.t_act += time.time() - t0
+        if not acts:
+            return {"type": "joint_delta", "values": [0.0] * 6, "gripper": 1.0}
+        return {"type": "action_chunk", "actions": [
+            {"type": "joint_delta", "values": [float(x) for x in dq], "gripper": float(g)} for dq, g in acts]}

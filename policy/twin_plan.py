@@ -98,3 +98,36 @@ def imagine(env, max_steps, budget_s=40.0):
     res = r.res
     return rec, dict(success=bool(res and res.success), score=float(res.score) if res else 0.0,
                      steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=env.protective_stop)
+
+
+def imagine_goal(env, return_q, max_steps, budget_s=20.0):
+    """Closed-loop round: run the twin's single goal with rcskills, then lift and return to `return_q`
+    (the wrist survey pose) so the real robot can re-look. Returns recorded [(dq, grip)] and the outcome."""
+    rec = []; step0 = env.step; t = time.time()
+
+    def step(a):
+        if time.time() - t > budget_s:
+            raise StopIteration("imagination budget")
+        rec.append((np.asarray(a.values, float).copy(), float(a.gripper)))
+        return step0(a)
+    env.step = step
+    W = core.World(env, 0.0, 0.0, 0); r = core.Runner(env, W, max_steps=max_steps); err = None
+    try:
+        for g in skills.order_goals(env.task.goals):
+            skills.run_goal(r, g)
+        r.hold(6, grip=1.0)
+    except Exception as e:
+        err = repr(e)
+    goal_ok = bool(r.res and r.res.success); stop = env.protective_stop
+    if r.res is not None and r.res.done and not stop:
+        r.res = None   # the twin episode ends on success; keep stepping so the return move is recorded
+    try:
+        try:
+            p, R = r.palm(); r.goto(p + skills.UP * 0.12, R)
+        except Exception:
+            pass
+        r.move(np.asarray(return_q, float)); r.hold(8, grip=1.0)
+    except Exception as e:
+        err = err or f"return: {e!r}"
+    env.step = step0
+    return rec, dict(success=goal_ok, steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=stop)
