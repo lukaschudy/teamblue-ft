@@ -69,6 +69,9 @@ def _norm(t):
     t = re.sub(r"\bthe (left|right)(?:most|-most|-hand) (hole|pocket)\b", r"the \2 on the \1", t)
     t = re.sub(r"\bon the far (left|right)\b", r"on the \1", t)
     t = re.sub(r"(?:,| and| but)? leave [^;]*? (?:alone|where (?:it|they) (?:is|are)|untouched|in place|as (?:it|they) (?:is|are))\b", " ", t)
+    t = re.sub(r"(?:[,;.]| and| but)?\s*\bleave\b([^.;]*)", lambda m: m.group(0) if re.search(r"\b(?:tray|hole|pocket|fixture|bore|seat)s?\b", m.group(1)) else " ", t)
+    t = re.sub(r"\b(?:the )?(\w+(?:est|er)|small|large|big|middle) and (?:the )?(\w+(?:est|er)|small|large|big|middle) (bolt|nut|washer)s?\b", r"the \1 \3 and the \2 \3", t)
+    t = re.sub(r"\b(the (?:\w+ )?(?:bolt|nut|washer)), (the (?:\w+ )?(?:bolt|nut|washer)),? and ", r"\1 and \2 and ", t)
     t = re.sub(r"(?:[,;]| and| but)? (?:ignore|don't touch|do not touch|don't move|do not move|without touching|without moving)\b[^;]*", " ", t)
     t = re.sub(r"\s*,\s*not the [^,;]*?\s*,", " ", t)
     t = re.sub(r",? (?:but )?not the [^,;]*?(?=\s*[,;]|\s*$)", " ", t)
@@ -199,7 +202,10 @@ def _clean(d):
 
 BOUND = {",", ";", "then", "and", "finally", "next", "afterwards", "before", "after", "once", "first", "while"}
 
+HEADER = re.compile(r"^\s*(?:sort|clear|tidy|organi[sz]e|arrange)\b[^:.]*:\s*", re.I)
+
 def parse(text):
+    text = HEADER.sub("", text)
     t = _norm(text)
     ordered = bool(re.search(r"\b(then|first|finally|next|afterwards|after|before|once|in that order|followed by)\b", t))
     if re.search(r"\bin (?:either|any) order\b", t): ordered = False
