@@ -23,6 +23,26 @@ def T(p, R): M = np.eye(4); M[:3, :3] = R; M[:3, 3] = p; return M
 def inv(M): R, p = M[:3, :3], M[:3, 3]; return T(-R.T @ p, R.T)
 def yaw_R(yaw): c, s = math.cos(yaw), math.sin(yaw); return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.]])
 
+
+HEAD_GRIP = __import__("os").environ.get("RC_HEAD_GRIP", "0") == "1"   # head-up regrasp grips the bolt head
+PRESHAPE_Z = 0.30     # palm height to reach before closing the fingers to a grasp pre-shape
+CONTACT_VMAX = float(__import__("os").environ.get("RC_CONTACT_VMAX", "0.40"))  # m/s flange ceiling while tipping/standing a part: contact jolts the real arm past the twin's
+
+
+def contact_capped(fn):
+    """Run a skill with the flange speed ceiling lowered to the `contact_vmax` opt (CONTACT_VMAX)."""
+    import functools
+    @functools.wraps(fn)
+    def run(r, *a, **k):
+        o = r.W._opts; old = o.get("speed_limit", None)
+        cap = o.get("contact_vmax", CONTACT_VMAX)
+        o["speed_limit"] = min(cap, old) if old is not None else cap
+        try: return fn(r, *a, **k)
+        finally:
+            if old is None: o.pop("speed_limit", None)
+            else: o["speed_limit"] = old
+    return run
+
 class Grasp:
     def __init__(self, g, R, hw, u=0.0, margin=0.012, table=True):
         self.g, self.R, self.hw, self.u, self.margin = np.asarray(g, float), R, hw, u, margin
@@ -71,6 +91,16 @@ def bolt_grasps(W, name, mode="mid"):
     s = W._opts.get("bolt_s", 0.008)
     g = p + ah * ((tp.under_head_x - s) if head_up else (tp.tip_x + W._opts.get("bolt_s_tip", 0.012)))
     ahh = unit(ah * [1, 1, 0])
+    if head_up and W._opts.get("head_grip", HEAD_GRIP):
+        # grip the head itself, approach leaning far along the axis (shank pointing away from the palm): one wrist
+        # turn leaves the bolt hanging straight down from its head instead of pivoting across the pads
+        gh = p + ah * tp.head_local_x
+        for beta in W._opts.get("head_betas", (60, 50, 70, 40)):
+            b = math.radians(beta)
+            for y in (np.cross(ahh, UP), -np.cross(ahh, UP)):
+                R0 = down_frame(y); Rt = tilt(R0, b)
+                if np.dot(Rt[:, 2], ahh) > 0: Rt = tilt(R0, -b)
+                gr = Grasp(gh, Rt, 0.5 * tp.across_flats); gr.pen = 0.003 * abs(beta - 60); out.append(gr)
     for beta in W._opts.get("betas", (45, 35, 55, 25, 65)):
         b = math.radians(beta)
         for y in (np.cross(ahh, UP), -np.cross(ahh, UP)):
@@ -95,6 +125,12 @@ def washer_grasps(W, name):
 # ---------------------------------------------------------------- pick
 class GraspSlip(RuntimeError): pass
 class NoGrasp(RuntimeError): pass
+class Checkpoint(RuntimeError):
+    """Stop the plan at the hover before a final place descent (imagine_goal(checkpoint=True))."""
+    def __init__(self, name): super().__init__(f"checkpoint before placing {name}"); self.name = name
+class Replan(RuntimeError):
+    """Stop the plan here (e.g. a bolt just laid down for a regrasp): the real state must be re-perceived."""
+    def __init__(self, name): super().__init__(f"replan after laying down {name}"); self.name = name
 
 def part_radius(tp):
     if tp.shape == "bolt": return 0.5 * (abs(tp.tip_x) + 0.03)
@@ -109,6 +145,7 @@ def part_support(W, name, d):
         best = max(best, float(cc @ d) + c.half * abs(ud) + c.radius * math.sqrt(max(0.0, 1.0 - ud * ud)))
     return best
 
+@contact_capped
 def push_over(r: Runner, name, dist=0.07):
     """Fallback when no grasp is feasible (part jammed against the fixture, at the edge of the safety box,
     or leaning in a pose every grasp rules out): sweep it along its support (table, tray base or fixture top)
@@ -188,7 +225,7 @@ def lift_route(r: Runner, p0, R0, pg, Rg, qg, high_z, free, heights=(0.20, 0.25,
 def pick(r: Runner, name, grasps, lift=0.10, approach=0.07):
     """Try grasps (ordered) for IK/collision feasibility, take the cheapest feasible one, execute.
     Returns the Grasp and the modelled in-hand part pose (palm frame)."""
-    best = None
+    best = None; g0 = r.grip
     for gr in grasps:
         try:
             pre = gr.palm - gr.R[:, 2] * approach
@@ -201,6 +238,11 @@ def pick(r: Runner, name, grasps, lift=0.10, approach=0.07):
         if best is None or cost < best[0] - 1e-3: best = (cost, gr, qp, qf)
     if best is None: raise NoGrasp(f"pick {name}: no feasible grasp; " + " | ".join(r.log[-2:])[:300])
     _, gr, qp, qf = best
+    if gr.pre < g0 - 0.05:   # closing pads reach ~2 cm lower: clear the fixture/parts before pre-shaping
+        r.grip = g0; p0, R0 = r.palm()
+        if p0[2] < PRESHAPE_Z:
+            try: r.line(np.r_[p0[:2], PRESHAPE_Z], R0)
+            except RuntimeError: pass
     r.grip = gr.pre
     pi, Ri = r.W.part_pose(name)
     reach(r, qp)
@@ -233,6 +275,21 @@ def pick(r: Runner, name, grasps, lift=0.10, approach=0.07):
             r.held = None; r.hold(OPEN_STEPS, grip=1.0)
             raise GraspSlip(f"pick {name}: part not in hand after lift")
     return gr, Tp
+
+def checkpoint(r: Runner, name):
+    """Hover just before a final place descent: the twin records the predicted held-part pose here."""
+    cb = getattr(r, "on_checkpoint", None)
+    if cb is not None and not getattr(r, "_no_cp", False): cb(name)
+
+def no_checkpoint(fn):
+    """Intermediate placements (laying a bolt down, standing it up on the table) are not goal checkpoints."""
+    import functools
+    @functools.wraps(fn)
+    def run(r, *a, **k):
+        old = getattr(r, "_no_cp", False); r._no_cp = True
+        try: return fn(r, *a, **k)
+        finally: r._no_cp = old
+    return run
 
 def release(r: Runner, name, back=0.08):
     r.settle()
@@ -299,6 +356,7 @@ def place_pose(r: Runner, name, targets, above=0.06, allow=(), release_back=0.08
         if Tw is not None:
             Tpalm = Tw @ inv(r.inhand); pp, Rp = Tpalm[:3, 3], Tpalm[:3, :3]
             r.line(pp + UP * above, Rp, allow=(name, *allow))
+    checkpoint(r, name)
     for k in range(r.W._opts.get("place_tries", 2)):
         r.line(pp, Rp, allow=(name, *allow))
         if not r.W._opts.get("arrive_check", True): break
@@ -418,6 +476,7 @@ def insert_bolt(r: Runner, name, seat, rest, on=None):
             if err < tol and tilt < 1.0 and abs(M[2, 3] - pc[2]) < 0.003: return
             r.line(M[:3, 3], M[:3, :3], allow=(name,))
     servo(shank + clear)
+    checkpoint(r, name)
     mouth = shank + max(o.get("mouth_clear", 0.004), rest - seat.top_z + 0.003)  # tip just over the mouth / washer
     if o.get("servo_mouth", True):
         Tp = Tt.copy(); Tp[2, 3] += mouth; M = Tp @ inv(r.inhand)
@@ -500,6 +559,7 @@ def nut_vertices(tp):
     return np.array([[rc * math.cos(math.radians(30 + 60 * k)), rc * math.sin(math.radians(30 + 60 * k)), sz * 0.5 * tp.thickness]
                      for k in range(6) for sz in (-1, 1)])
 
+@contact_capped
 def tip_nut(r: Runner, name):
     """Lay an on-edge nut flat: pinch its faces high up (pad tips well above the table), tilt it about the pad
     width axis, set its lowest corner on the table, open a little and back the pads out so it falls on a face."""
@@ -606,6 +666,8 @@ def regrasp_yaws(r: Runner, name, spot, want):
         finally: del W.part_pose
     return ok
 
+@no_checkpoint
+@contact_capped
 def lay_down_bolt(r: Runner, name, want=None):
     """Put a held bolt down lying (head slightly low) on free table near where it was picked, clear of the
     fixture and the other parts so the re-grasp has room. want: the in-hand orientation the next grasp needs;
@@ -659,6 +721,8 @@ def head_sink(tp, seat):
 # ---------------------------------------------------------------- top-level skills
 def acquire(r: Runner, name, want="any", tries=3):
     """_acquire with re-planning from the new state when a grasp slips or a topple leaves the part tilted."""
+    if r.held == name and getattr(r, "inhand", None) is not None:   # resumed from a hover with the part in hand
+        return r.grasp, r.inhand
     k = pushes = 0
     while True:
         try: return _acquire(r, name, want)
@@ -692,12 +756,14 @@ def _acquire(r: Runner, name, want="any"):
     if st in ("standing", "leaning", "head_up"):
         pick(r, name, bolt_grasps(W, name, "top" if st == "standing" else "mid"))
         lay_down_bolt(r, name); st = classify(W, name)
+        if W._opts.get("replan_after_lay"): raise Replan(name)
         if st != "lying": raise RuntimeError(f"lay-down left bolt {st}")
     try: return pick(r, name, bolt_grasps(W, name, want))
     except RuntimeError as e:   # e.g. head against the fixture: pick it anywhere, lay it down in the open, retry
         if "no feasible grasp" not in str(e): raise
         if DEBUG: print("  no", want, "grasp: relocate first")
         pick(r, name, bolt_grasps(W, name, "mid")); lay_down_bolt(r, name, want)
+        if W._opts.get("replan_after_lay"): raise Replan(name)
         return pick(r, name, bolt_grasps(W, name, want))
 
 def to_tray(r: Runner, name):
@@ -785,6 +851,7 @@ def standing_targets(tp, xy, floor_z, rise, nyaw=12):
         out.append(T(pos, R))
     return out
 
+@contact_capped
 def place_standing(r: Runner, name, targets, above=0.05):
     """Carry the held bolt above the best target, re-estimate the in-hand pose, descend, release low."""
     best = None
@@ -807,6 +874,7 @@ def place_standing(r: Runner, name, targets, above=0.05):
     Tpalm = targets[i] @ inv(r.inhand); pp, Rp = Tpalm[:3, 3], Tpalm[:3, :3]
     if DEBUG: print(f"  place_standing step {r.steps} palm target {np.round(pp,3)} part axis {np.round(R[:,0],2)}")
     r.line(pp + UP * above, Rp, allow=(name,))
+    checkpoint(r, name)
     r.line(pp, Rp, allow=(name,), vmax=r.W._opts.get("descend", 1.0) * VMAX)
     release(r, name, r.W._opts.get("release_back", 0.08))
 
@@ -820,6 +888,8 @@ def stand_grasps(W, name):
         gr = Grasp(g, down_frame(yaw_R(k * math.pi / 8)[:, 0]), 0.5 * tp.diameter); out.append(gr)
     return out
 
+@no_checkpoint
+@contact_capped
 def stand_up_on_table(r: Runner, name):
     """Lying bolt -> standing on its head on the table near where it lay (tilted tip grasp, rotate, put down)."""
     p0, _ = r.W.part_pose(name); f = r.W.fixture(); tp = r.W.part(name)
@@ -1057,6 +1127,7 @@ def washer_on_bolt(r: Runner, name, bolt):
         if DEBUG: print(f"  washer hover step {r.steps} err {np.round(err*1000,1)} mm tilt {math.degrees(math.acos(min(1,abs(wR[2,2])))):.1f}")
         if np.linalg.norm(err) < 0.0007: break
         r.line(pc + err, Rc, allow=(name, bolt), vmax=0.02)
+    checkpoint(r, name)
     pc0, Rc = r.palm(); w0 = W.part_pose(name)[0]
     probe = o.get("washer_probe", 0.0025)       # descent below the tip used to test that the shank entered
     sleeve = o.get("washer_sleeve", 0.015)
@@ -1097,6 +1168,7 @@ def washer_on_bolt(r: Runner, name, bolt):
 def run_goal(r: Runner, goal):
     """One engine Goal -> skill."""
     W = r.W
+    if W._opts.get("skip_met", True) and r.env._goal_ok(goal): return   # e.g. a washer already seated over its bore
     if not goal.seat: return washer_on_bolt(r, goal.part, goal.on)
     seat = W.seats()[goal.seat]; tp = W.part(goal.part)
     if seat.kind == "tray":
