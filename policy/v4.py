@@ -166,22 +166,22 @@ def map_goals(spec, hyps):
 
 def goal_seats(obs):
     """Fixture seats occupied in the goal views (goal arm pose = HOME), from the net's seat assignment. Seat positions are
-    fixed fixture geometry, so this stays reliable when a part's size is misread. Empty when unavailable."""
+    fixed fixture geometry, so this stays reliable when a part's size is misread. With extra goal-ensemble nets, a seat
+    counts when a majority of nets see it filled. Empty when unavailable."""
     try:
-        from .perception import estimate
+        from .perception import estimate, estimate_with, goal_ensemble
         g = obs.get("goal") or {}
         if "wrist" not in g:
             return set()
-        E = estimate(g["wrist"], list(HOME_Q_V4), g.get("left"), g.get("right"))
-        return {p["seat"] for p in E["parts"] if p.get("seat") and p["seat"] != "tray"}
+        args = (g["wrist"], list(HOME_Q_V4), g.get("left"), g.get("right"))
+        votes = [estimate(*args)] + [estimate_with(P, *args) for P in goal_ensemble()]
+        sets = [{p["seat"] for p in E["parts"] if p.get("seat") and p["seat"] != "tray"} for E in votes]
+        if len(sets) > 1:
+            print(f"[v6] goal-image seats per net {[sorted(x) for x in sets]}", flush=True)
+        return {s for s in set().union(*sets) if 2 * sum(s in x for x in sets) > len(sets)}
     except Exception:
         traceback.print_exc()
         return set()
-
-
-SEAT_PART = {"hex_m24": "nut_m24", "hex_m30": "nut_m30", "hex_m36": "nut_m36",
-             "bore_m16": "bolt_m16x50", "bore_m24": "bolt_m24x70", "bore_m30": "bolt_m30x100"}
-
 
 def check_goal_seats(goals, filled, hyps=(), seated_now=()):
     """Retarget a parsed fixture seat that is empty in the goal views to the one unclaimed goal-filled seat of its type."""
@@ -360,6 +360,11 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                     estimate(np.zeros((360, 640, 3), np.uint8), list(HOME_Q_V4),
                              np.zeros((360, 640, 3), np.uint8), np.zeros((360, 640, 3), np.uint8))
                 print(f"[v4r] perception net on {dev}, warm-up {time.time() - t0:.1f} s", flush=True)
+                from .perception import estimate_with, goal_ensemble
+                for P in goal_ensemble():
+                    estimate_with(P, np.zeros((360, 640, 3), np.uint8), list(HOME_Q_V4),
+                                  np.zeros((360, 640, 3), np.uint8), np.zeros((360, 640, 3), np.uint8))
+                print(f"[v4r] goal-image ensemble: {1 + len(goal_ensemble())} nets", flush=True)
             except Exception:
                 traceback.print_exc(); self.use_net = False
         try:   # parser LLM fallback: load + warm up here (GPU only; on CPU a call takes ~7 s, so rules-only)

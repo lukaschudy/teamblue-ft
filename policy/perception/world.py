@@ -303,7 +303,19 @@ def estimate(wrist_img_rgb, joint_pos, left_img=None, right_img=None):
     ms}. Stateless across calls (no fusion); loads $RC_WEIGHTS_DIR/perception/net.pt once."""
     global _DEFAULT
     if _DEFAULT is None: _DEFAULT = NetPerception()
-    P = _DEFAULT; t0 = time.perf_counter()
+    return estimate_with(_DEFAULT, wrist_img_rgb, joint_pos, left_img, right_img)
+
+_ENSEMBLE = None
+
+def goal_ensemble():
+    """Extra nets for the fixed goal views: $RC_WEIGHTS_DIR/perception/goal_ensemble/*.pt (empty when absent)."""
+    global _ENSEMBLE
+    if _ENSEMBLE is None:
+        _ENSEMBLE = [NetPerception(ckpt=c) for c in sorted((weights_dir() / "perception" / "goal_ensemble").glob("*.pt"))]
+    return _ENSEMBLE
+
+def estimate_with(P, wrist_img_rgb, joint_pos, left_img=None, right_img=None):
+    t0 = time.perf_counter()
     imgs = {"wrist": decode(wrist_img_rgb)}
     if left_img is not None: imgs["left"] = decode(left_img)
     if right_img is not None: imgs["right"] = decode(right_img)
