@@ -286,6 +286,11 @@ class NetPerception:
         if E["pose"] is None: E["pose"] = np.array(self.pose)
         r = _refine(E, E["cams"], seat_id); return {"xy": np.array(r["xy"]), "yaw": float(r["yaw"])}
 
+    def held_offset(self, obs, part_kind, joint_pos=None, seat_id=None):
+        """Held part's pose in the palm frame from the hover view; see held.py."""
+        from .held import held_offset
+        return held_offset(obs, part_kind, joint_pos, seat_id)
+
 
 _DEFAULT = None
 

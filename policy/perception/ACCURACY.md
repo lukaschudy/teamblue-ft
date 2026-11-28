@@ -59,3 +59,33 @@ and the tray) is the occlusion-heavy split.
   right ones with 2 poses (89% / 16% with 3). `World.occluded()` lists those ids, so the policy can ask for
   another pose.
 - CPU runtime is about 1.3–2 s per frame (L40S about 0.35 s), so 2 poses cost about 0.7 s on the judged GPU.
+
+## Held part in the gripper: `held_offset` (v7)
+
+`held_offset(obs, part_kind, joint_pos=None)` (also `NetPerception.held_offset`) returns the held part's pose in the
+palm frame (`gripperframe`, the rcskills `r.inhand` convention): `xy_tool`, `z_tool`, `Tp` (4x4), bolt
+`axis_tilt_deg` (shank vs world vertical, via FK) / `axis_tilt_tool_deg` (shank vs palm approach) / `tilted`
+(`axis_tilt_deg > 10`), nut `yaw_deg` (mod 60), `pos_world`, `conf`, `ms`. Wrist image only (the camera is rigid to
+the palm, so no calibration is needed; side views add nothing here). ResNet18 regressor on a 240x320 crop of the
+wrist image; weights `perception/held.pt` (51 MB).
+
+Data: physics grasps from rcskills @ 17c4905 episodes (11 tasks incl. the hs_* packs, 2 mm / 2 deg perception noise
+on the grasp), GT = part pose in the palm frame from the sim. Train 21,939 frames, held-out 2,196 frames from
+different seeds. "hover" = palm 2-9 cm above the target seat, before the final descent. Scored through this module
+(JPEG in, dict out) on an L40S.
+
+| subset | n | xy med / p90 mm | <=0.5 mm | <=1 mm | conf>=0.5: kept, <=0.5 mm | bolt tilt err med/p90 | tilt>10 flag: correct, missed/tilted, false | nut yaw med, <=1 deg |
+|---|---|---|---|---|---|---|---|---|
+| bolt_m16x50 hover | 337 | 0.08 / 0.28 | 97% | 98% | 100%, 97% | 0.08 / 0.33 deg | 99.4%, 0/0, 2 | - |
+| bolt_m24x70 hover | 210 | 0.15 / 0.46 | 90% | 99% | 100%, 90% | 0.11 / 0.44 deg | 100%, 0/0, 0 | - |
+| bolt_m30x100 hover | 231 | 0.18 / 0.89 | 81% | 90% | 99%, 81% | 0.15 / 1.02 deg | 99.6%, 0/19, 1 | - |
+| nut_m24 hover | 82 | 0.53 / 1.95 | 49% | 74% | 0%, - | - | - | 0.08 deg, 100% |
+| nut_m30 hover | 67 | 0.48 / 1.94 | 52% | 70% | 0%, - | - | - | 0.03 deg, 100% |
+| nut_m36 hover | 160 | 0.56 / 1.58 | 45% | 78% | 0%, - | - | - | 0.00 deg, 100% |
+| washer_m33 hover | 58 | 0.10 / 0.27 | 95% | 97% | 100%, 95% | - | - | - |
+| all hover | 1145 | 0.16 / 0.97 | 79% | 90% | 73%, 91% | 0.10 / 0.52 deg | 99.6%, 0/19, 3 | 0.01 deg, 100% |
+| all frames | 2196 | 0.16 / 0.85 | 81% | 92% | 81%, 88% | 0.11 / 0.79 deg | 99.7%, 0/296, 4 | 0.02 deg, 98% |
+
+The rcskills modelled in-hand pose (from the pre-grasp perception) is off by 1.35 / 3.35 mm (median / p90) on the
+same hover frames. Runtime: 3.2 ms median per call on an L40S (decode + net + FK); one look. Nut xy is the weak
+case (about 0.5 mm median): conf is low for nuts at hover, so keep the modelled pose or take a second look there.
