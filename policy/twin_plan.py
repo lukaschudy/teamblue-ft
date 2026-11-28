@@ -3,7 +3,7 @@ from __future__ import annotations
 import math, time
 import numpy as np, mujoco
 from .rcskills import core, skills
-from .twin.rc_twin.tasks.tabletop import TabletopEnv, TableTask, NOMINAL_POSE, KIT
+from .twin.rc_twin.tasks.tabletop import TabletopEnv, TableTask, NOMINAL_POSE, KIT, START_POSES
 
 
 def _quat(R):
@@ -51,6 +51,12 @@ def _nut_edge(ax, part, xy):
 SPOTS = ((0.62, -0.32), (0.84, -0.32), (0.70, -0.12), (0.92, -0.12))   # task-frame (pre LAYOUT_SHIFT) legal spawn spots; poses overridden
 
 
+def _spawn_pose(h):
+    """Engine start-pose label for a hypothesis: Goal validation needs it (a washer-on-bolt base must start standing)."""
+    poses = START_POSES.get(KIT[h["kind"]].shape, ("lying",))
+    return h["state"] if h.get("state") in poses else "lying"
+
+
 def build_twin(hyps, goals, fixture, q, grip=1.0, settle_s=0.6):
     """hyps: list of dict(id, kind, state, xy, dir|yaw). goals: engine Goal dicts using hyp ids.
     fixture: (x, y, yaw rad). q: measured arm joints. Returns a reset TabletopEnv matching the estimate."""
@@ -58,7 +64,7 @@ def build_twin(hyps, goals, fixture, q, grip=1.0, settle_s=0.6):
             "description": "twin", "goals": goals,
             "parts": [{"id": h["id"], "part": h["kind"],
                        "spawn": {"xy": list(SPOTS[i]), "jitter": [0.01, 0.01], "yaw_deg": 0,
-                                 "yaw_jitter_deg": 180, "pose": "lying"}} for i, h in enumerate(hyps)]}
+                                 "yaw_jitter_deg": 180, "pose": _spawn_pose(h)}} for i, h in enumerate(hyps)]}
     env = TabletopEnv(TableTask.from_json(spec, default_visibility="public")); env.render = False
     fx = (fixture[0] - NOMINAL_POSE.x, fixture[1] - NOMINAL_POSE.y, math.degrees(fixture[2] - NOMINAL_POSE.yaw))
     core.reset(env, 0, fixture=fx)

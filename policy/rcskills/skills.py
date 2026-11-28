@@ -138,17 +138,36 @@ def check_held(r: Runner, name, tol=0.04):
     if np.linalg.norm(p - exp) > tol:
         raise PartDropped(f"{name} dropped: {1000*np.linalg.norm(p - exp):.0f} mm from the in-hand model")
 
+def wait_fingers(r: Runner, nmax=14, tol=0.02):
+    """Hold until the gripper joints stop moving toward the commanded opening."""
+    m = r.env.model
+    dofs = [m.jnt_dofadr[j] for j in range(m.njnt) if m.joint(j).name.startswith("gripper")]
+    for i in range(nmax):
+        if i and np.abs(r.env.data.qvel[dofs]).max() < tol: break
+        r.hold(1)
+
 def reach(r: Runner, qg, allow=(), high_z=0.30):
     """Empty-hand joint move to qg; via lifted poses when the direct path hits the fixture or parts."""
+    wait_fingers(r)   # plan with the pads where they will be (closing pads reach ~2 cm lower)
     r.P.sync()
-    if r.P.path_free(r.q, qg, allow): r.move(qg); return
+    if r.P.path_free(r.q, qg, allow, step=0.02): r.move(qg); return
     pg, Rg = r.palm(qg); p0, R0 = r.palm()
-    try:
-        q1 = r.solve(np.array([p0[0], p0[1], max(high_z, p0[2])]), R0, allow)
-        q2 = r.solve(np.array([pg[0], pg[1], max(high_z, pg[2])]), Rg, allow, ref=qg)
-    except RuntimeError:
-        r.move(qg); return
+    lifted = lift_route(r, p0, R0, pg, Rg, qg, high_z, lambda qa, qb: r.P.path_free(qa, qb, allow, step=0.02),
+                        allow=allow)
+    if lifted is None: r.move(qg); return
+    q1, q2 = lifted
     r.line(r.palm(q1)[0], R0, allow=allow); r.move(q2); r.line(pg, Rg, allow=allow)
+
+def lift_route(r: Runner, p0, R0, pg, Rg, qg, high_z, free, heights=(0.20, 0.25, 0.30), **kw):
+    """Lowest via height (palm z) whose lifted segment is collision-free; falls back to high_z unchecked."""
+    for h in sorted({*(z for z in heights if z < high_z), high_z}):
+        try:
+            q1 = r.solve(np.array([p0[0], p0[1], max(h, p0[2])]), R0, **kw)
+            q2 = r.solve(np.array([pg[0], pg[1], max(h, pg[2])]), Rg, ref=qg, **kw)
+        except RuntimeError:
+            continue
+        if h == high_z or free(q1, q2): return q1, q2
+    return None
 
 def pick(r: Runner, name, grasps, lift=0.10, approach=0.07):
     """Try grasps (ordered) for IK/collision feasibility, take the cheapest feasible one, execute.
@@ -205,7 +224,11 @@ def release(r: Runner, name, back=0.08):
     r.hold(OPEN_STEPS, grip=1.0)
     r.held = None
     p, R = r.palm()
-    r.line(p - R[:, 2] * back * 0.5 + UP * back * 0.5, R, allow=(name,))
+    for q in (p - R[:, 2] * back * 0.5 + UP * back * 0.5, p + UP * back * 0.7, p + UP * back * 0.3):
+        try:
+            r.line(q, R, allow=(name,)); return
+        except RuntimeError:
+            continue
 
 def expand_rolls(r, targets, axis, keep=2, n=24):
     """Each target re-rolled about the part's symmetry axis (part frame 0=x, 2=z); keep the rolls whose
@@ -307,11 +330,10 @@ def transfer(r: Runner, qg, name, high_z=0.40):
     Tin = r.inhand
     if path_free_held(r, r.q, qg, name, Tin): r.move(qg); return
     pg, Rg = r.palm(qg); p0, R0 = r.palm()
-    try:
-        q1 = r.solve(np.array([p0[0], p0[1], max(high_z, p0[2])]), R0, allow=(name,), held=name)
-        q2 = r.solve(np.array([pg[0], pg[1], max(high_z, pg[2])]), Rg, allow=(name,), held=name, ref=qg)
-    except RuntimeError:
-        r.move(qg); return
+    lifted = lift_route(r, p0, R0, pg, Rg, qg, high_z, lambda qa, qb: path_free_held(r, qa, qb, name, Tin),
+                        heights=(0.25, 0.30, 0.35), allow=(name,), held=name)
+    if lifted is None: r.move(qg); return
+    q1, q2 = lifted
     r.line(r.palm(q1)[0], R0, allow=(name,)); r.move(q2); r.line(pg, Rg, allow=(name,))
 
 # ---------------------------------------------------------------- bolt insertion
@@ -450,6 +472,11 @@ def topple_bolt(r: Runner, name):
         return
     raise RuntimeError("topple bolt: infeasible")
 
+def pinch_frame(y):
+    """Palm frame with the fingers along y (e.g. a leaning nut's axis) and the approach as close to straight
+    down as is perpendicular to y; equals down_frame(y) for a horizontal y."""
+    y = unit(y); z = unit(-UP + (UP @ y) * y); return np.column_stack([np.cross(y, z), y, z])
+
 def nut_vertices(tp):
     """Hex prism corners in the nut body frame (axis z, flat normals body ±x rotated k*60 deg)."""
     rc = tp.across_flats / math.sqrt(3.0)
@@ -463,8 +490,10 @@ def tip_nut(r: Runner, name):
     AF = tp.across_flats; tipz = o.get("tip_grasp_z", 0.4) * AF
     grasps = []
     for s in (1, -1):
-        gr = Grasp(p, down_frame(s * a), 0.5 * tp.thickness)
-        gr.palm[2] = max(gr.palm[2], tipz + gr.Zc + PAD_HALF[2]); grasps.append(gr)
+        gr = Grasp(p, pinch_frame(s * R[:, 2]), 0.5 * tp.thickness)
+        need = tipz + gr.Zc + PAD_HALF[2] - gr.palm[2]   # raise the pads along the approach axis
+        if need > 0: gr.palm = gr.palm - gr.R[:, 2] * need / max(-gr.R[2, 2], 0.5)
+        grasps.append(gr)
     gr, _ = pick(r, name, grasps, lift=o.get("tip_lift", 0.03))
     r.settle()
     pn, Rn = W.part_pose(name); pc, Rc = r.palm(); Tp = inv(T(pc, Rc)) @ T(pn, Rn); r.inhand = Tp

@@ -12,13 +12,16 @@ from ..twin.rc_twin.tasks import tabletop as TT, variation as VAR
 from ..twin.rc_twin.tasks.tabletop import TabletopEnv, TableTask
 from ..twin.rc_twin.tasks.fixture import FixturePose, seats_for, FIXTURE_SPEC, FIXTURE_ORIGIN, NOMINAL_YAW
 from ..twin.rc_twin.schema import JointDelta
-from ..twin.rc_twin.arm_limits import SAFETY_PLANES, BOX_BODIES, J1_RANGE, J3_RANGE
+from ..twin.rc_twin.arm_limits import SAFETY_PLANES, BOX_BODIES, J1_RANGE, J3_RANGE, JOINT_STEP_CLAMP
 
 VMAX = 0.0495          # rad per step, under the 0.05 clamp
-FLANGE_STEP = 0.015    # m per 50 ms step: 0.30 m/s; the servo overshoots ~50% on direction changes (0.6 m/s stop)
-FLANGE_RAMP = 0.004    # m/step^2: per-step flange displacement grows by at most this (soft start)
-FLANGE_STEP_LOW = 0.010  # near the table contacts jolt the flange: 0.20 m/s while the palm is below LOW_Z
+FIX_CLEAR = float(os.environ.get("RC_FIX_CLEAR", "0.0"))   # planner clearance (m) kept from fixture geoms: covers perceived-pose error
+FLANGE_STEP = 0.05     # m per 50 ms step: path cap only; the speed governor below is what keeps tool0 under the stop
+FLANGE_RAMP = 0.05     # m/step^2: per-step flange displacement growth cap (soft start)
+FLANGE_STEP_LOW = 0.020  # near the table contacts jolt the flange: 0.40 m/s while the palm is below LOW_Z
 LOW_Z = 0.12
+SPEED_LIMIT = 0.50     # m/s: predicted flange (tool0) speed ceiling; the protective stop is at 0.6
+GOVERN = True          # predict every step on a copy of the live physics and scale it to stay under SPEED_LIMIT
 TRACK_TOL = 0.05       # rad of servo tracking error tolerated before the target is pulled back
 BOX_MARGIN = 0.01      # m kept inside the safety box by every UR joint origin
 JOINT_MARGIN = 0.03    # rad kept inside the J1 / J3 ranges
@@ -103,6 +106,12 @@ class World:
 class Planner:
     def __init__(self, env):
         self.env, self.m = env, env.model
+        self.fix_clear = FIX_CLEAR
+        self.fixture_geoms = {g for g in range(self.m.ngeom) if (self.m.geom(g).name or "").startswith("fixture")}
+        if self.fix_clear > 0:   # private model copy: the margin only widens the planner's contact search
+            import copy
+            self.m = copy.deepcopy(env.model)
+            for g in self.fixture_geoms: self.m.geom_margin[g] = self.fix_clear
         self.d = mujoco.MjData(self.m); self.site = env.tip
         m = self.m; root = m.body_rootid[m.body("base_link").id]
         self.robot = np.array([m.body_rootid[m.geom_bodyid[g]] == root for g in range(m.ngeom)])
@@ -162,7 +171,8 @@ class Planner:
             op = gp.get(other)
             if op is not None and (op in allow or op == held): continue
             if other == self.table and c.dist > -table_slack: continue
-            if c.dist < -0.0005: bad.append((self.m.geom(mine).name, self.m.geom(other).name or op))
+            lim = self.fix_clear - 0.0005 if other in self.fixture_geoms else -0.0005
+            if c.dist < lim: bad.append((self.m.geom(mine).name, self.m.geom(other).name or op))
         return bad
     def collides(self, q, allow=(), held=None):
         if not self.safe(q):
@@ -189,12 +199,50 @@ class Runner:
         self.env, self.W = env, world; self.P = Planner(env); self.steps = 0
         self.grip = 1.0; self.res = None; self.max_steps = max_steps; self.log = []
         self.held = None
+        self._sd = mujoco.MjData(env.model); self._v6 = np.zeros(6)
+        self.flange_id = env.model.body("tool0").id; self.vpred = 0.0; self.governed = 0; self._fprev = 0.0
     @property
     def q(self): return self.env.target.copy()
+    def _speed(self, d):
+        mujoco.mj_objectVelocity(self.env.model, d, mujoco.mjtObj.mjOBJ_BODY, self.flange_id, self._v6, 0)
+        return float(np.linalg.norm(self._v6[3:]))
+    def predict(self, dq, hold=1):
+        """Peak flange speed over this step and `hold` zero steps after it, simulated on a copy of the live
+        physics with the engine's own servo (lookahead filter + velocity feed-forward)."""
+        env, d = self.env, self._sd
+        mujoco.mj_copyData(d, env.model, env.data)
+        lo, hi = env.ctrl_range[:6, 0], env.ctrl_range[:6, 1]
+        tgt, qc = env.target.copy(), env.q_cmd.copy()
+        g = env.grip_closed_ctrl + self.grip * (env.grip_open_ctrl - env.grip_closed_ctrl)
+        d.ctrl[env.grip_act] = g
+        alpha, ff = TT._LOOKAHEAD_ALPHA, TT._ARM_KV / TT._ARM_KP
+        peak = 0.0
+        for k in range(1 + hold):
+            v = np.clip(dq, -JOINT_STEP_CLAMP, JOINT_STEP_CLAMP) if k == 0 else np.zeros(6)
+            t1 = np.clip(tgt + v, lo, hi); qd = v / TT.CONTROL_DT
+            for _ in range(TT.SUBSTEPS):
+                qc += alpha * (t1 - qc)
+                d.ctrl[:6] = np.clip(qc + ff * qd, lo, hi)
+                mujoco.mj_step(env.model, d)
+                peak = max(peak, self._speed(d))
+            tgt = t1
+        return peak
     @property
     def done(self): return (self.res is not None and self.res.done) or self.steps >= self.max_steps
     def step(self, dq):
         if self.done: raise StopIteration("episode over")
+        dq = np.asarray(dq, float)
+        if not dq.any(): self._fprev = 0.0
+        if GOVERN and self.W._opts.get("govern", True):
+            lim = self.W._opts.get("speed_limit", SPEED_LIMIT); s = 1.0
+            for _ in range(6):
+                p = self.predict(s * dq)
+                if p <= lim: break
+                s = 0.0 if s < 0.05 else s * min(0.9, 0.97 * lim / p)
+            else:
+                s = 0.0
+            if s < 1.0: self.governed += 1
+            dq = s * dq; self.vpred = max(self.vpred, p)
         self.res = self.env.step(JointDelta(values=np.asarray(dq, float), gripper=float(self.grip)))
         self.steps += 1
     def move(self, qg, vmax=VMAX):
@@ -210,10 +258,11 @@ class Runner:
         return [np.array([q[0], -1.6, -1.8, q[3], q[4], q[5]]), np.array(HUB_Q), np.array([q[0], *HUB_Q[1:]])]
     def _move(self, qg, vmax=VMAX):
         qg = np.asarray(qg, float)
-        guard = 0; last = 0.0
+        guard = 0; last = self._fprev if self.W._opts.get("carry_ramp", True) else 0.0
         while True:
             e = self.env.data.qpos[:6] - self.q
-            if np.abs(e).max() > TRACK_TOL and guard < 20:
+            lag = self.env.data.qpos[:6] - (self.env.q_cmd if self.W._opts.get("track_cmd", True) else self.q)
+            if np.abs(lag).max() > TRACK_TOL and guard < 20:
                 guard += 1   # arm blocked or lagging: pull the target back so the servo cannot whip (speed stop)
                 self.step(np.clip(0.6 * e, -vmax, vmax)); continue
             dq = qg - self.q
@@ -222,12 +271,14 @@ class Runner:
             st = dq / n
             f0 = self.P.flange_pos(self.q); z0 = self.P.d.site_xpos[self.P.site][2]
             f1 = self.P.flange_pos(self.q + st); z1 = self.P.d.site_xpos[self.P.site][2]
-            df = np.linalg.norm(f1 - f0); cap = FLANGE_STEP_LOW if min(z0, z1) < LOW_Z else FLANGE_STEP
-            cap = min(cap, last + FLANGE_RAMP)
+            o = self.W._opts
+            df = np.linalg.norm(f1 - f0)
+            cap = o.get("fstep_low", FLANGE_STEP_LOW) if min(z0, z1) < LOW_Z else o.get("fstep", FLANGE_STEP)
+            cap = min(cap, last + o.get("framp", FLANGE_RAMP))
             if df > cap:
                 st = st * (cap / df); df = cap
             last = df
-            self.step(st)
+            self.step(st); self._fprev = df
     def hold(self, n, grip=None):
         if grip is not None: self.grip = grip
         for _ in range(n): self.step(np.zeros(6))
