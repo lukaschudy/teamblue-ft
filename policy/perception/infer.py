@@ -230,6 +230,7 @@ def view_parts(det, cam, view):
                     "axis": np.r_[0.0, 0.0, 1.0], "yaw": 0.0, "state": "head_up"}); used.append((Hh, "bolt"))
     return out
 
+SEAT_PRIOR = int(os.environ.get("OPTC_SEAT_PRIOR", 1))
 CORNER_RING = int(os.environ.get("OPTC_CORNER_RING", 0))  # experimental; enable once validated
 CC_W = float(os.environ.get("OPTC_CC_W", 0.7))
 ORPHAN_HEAD_Z = float(os.environ.get("OPTC_ORPHAN_HEAD_Z", 0.08))
@@ -257,7 +258,7 @@ def make_seats(pose):
                       "r": b["diameter"] * MM / 2, "floor_z": b["floor_z"] * MM, "top_z": top}
     for p in sp["hex_pockets"]:
         S[p["id"]] = {"kind": "hex_pocket", "xy": fix_to_world(fx, fy, fyaw, [p["xy"][0] * MM, p["xy"][1] * MM, 0])[:2],
-                      "r": p["across_flats"] * MM / 2, "floor_z": p["floor_z"] * MM, "top_z": top}
+                      "r": p["across_flats"] * MM / 2, "floor_z": p["floor_z"] * MM, "top_z": top, "yaw": fyaw}
     return S
 
 def fuse(dets_by_view, seats):
@@ -290,6 +291,11 @@ def fuse(dets_by_view, seats):
         p["seat"] = seat_for(pos, KIND[pid], seats) if seats else None
         if KIND[pid] == "nut" and p["state"] == "on_edge" and (p["seat"] or "").startswith("hex") and not any(x.get("edge") for x in c):
             p["state"] = "flat"
+        st = seats.get(p["seat"]) if (seats and SEAT_PRIOR) else None
+        if st is not None and st["kind"] == "hex_pocket" and KIND[pid] == "nut":  # seated nuts sit flats-to-flats: yaw = fixture yaw + 30 deg (mod 60)
+            p["state"] = "flat"; p["yaw"] = float(st["yaw"] + math.pi / 6)
+        if st is not None and st["kind"] == "hole_vertical" and KIND[pid] == "bolt":  # a bolt in a bore stands head-up
+            p["state"] = "head_up"; p["axis"] = [0.0, 0.0, 1.0]
         out.append(p)
     return out
 
