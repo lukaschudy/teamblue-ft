@@ -106,7 +106,7 @@ def imagine(env, max_steps, budget_s=40.0):
                      steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=env.protective_stop)
 
 
-def imagine_goal(env, return_q, max_steps, budget_s=20.0):
+def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=()):
     """Closed-loop round: run the twin's single goal with rcskills, then lift and return to `return_q`
     (the wrist survey pose) so the real robot can re-look. Returns recorded [(dq, grip)] and the outcome."""
     rec = []; exp = []; step0 = env.step; t = time.time(); fid = env.model.body("tool0").id
@@ -122,6 +122,11 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0):
     env.step = step
     W = core.World(env, 0.0, 0.0, 0); r = core.Runner(env, W, max_steps=max_steps); err = None
     try:
+        for name in push_first:   # retry after an unexplained real miss: knock it over into a different state first
+            try:
+                skills.push_over(r, name)
+            except Exception as e:
+                r.log.append(f"push_first {name}: {e!r}")
         for g in skills.order_goals(env.task.goals):
             skills.run_goal(r, g)
         r.hold(6, grip=1.0)

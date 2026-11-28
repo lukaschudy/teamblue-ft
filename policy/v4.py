@@ -485,12 +485,14 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                     g["on"] = o["id"]
                 elif "seat" not in g:
                     continue
+            unmoved = tr["tries"] >= 1 and float(np.linalg.norm(np.asarray(h["xy"]) - np.asarray(tr["xy"]))) < 0.01
+            push = (h["id"],) if unmoved and h.get("state") in ("leaning", "standing") and "bolt" in tr["kind"] else ()
             tr["tries"] += 1; tr["xy"] = np.asarray(h["xy"]); tr["h"] = dict(h)
             try:
                 sel = select(table if not first else hyps, [g])
                 env = build_twin(sel, [g], fixture, q)
                 budget = max(5.0, min(25.0, self.ACT_BUDGET_S - self.t_act - 5.0))
-                rec, info = imagine_goal(env, self.survey_q, remaining - 20, budget_s=budget)
+                rec, info = imagine_goal(env, self.survey_q, remaining - 20, budget_s=budget, push_first=push)
             except Exception:
                 traceback.print_exc(); rec, info = [], dict(err="twin build")
             self.rounds.append((tr["kind"], tr["tries"], {k: info.get(k) for k in ("success", "steps", "err", "wall", "stop")}))
