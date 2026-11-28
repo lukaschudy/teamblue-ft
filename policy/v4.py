@@ -314,6 +314,18 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 print(f"[v4r] perception net on {dev}, warm-up {time.time() - t0:.1f} s", flush=True)
             except Exception:
                 traceback.print_exc(); self.use_net = False
+        try:   # parser LLM fallback: load + warm up here (GPU only; on CPU a call takes ~7 s, so rules-only)
+            import torch
+            from .rcparse import api as rcp
+            if torch.cuda.is_available():
+                t0 = time.time()
+                if rcp._get_llm() is not None:
+                    rcp._llm.parse("put the bolt in the tray")
+                    print(f"[v4r] parser LLM ready, warm-up {time.time() - t0:.1f} s", flush=True)
+            else:
+                rcp._llm = False
+        except Exception:
+            traceback.print_exc()
         if self.use_net:   # tool turned 180 deg at the survey point: the offset wrist camera sees far more
             from .classical import Script, down_frame, SURVEY_TCP, HOME_Q
             q, ok = self.planner.ik(HOME_Q, SURVEY_TCP, down_frame(np.array([0, 1.0, 0])))
