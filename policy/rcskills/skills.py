@@ -24,7 +24,9 @@ def inv(M): R, p = M[:3, :3], M[:3, 3]; return T(-R.T @ p, R.T)
 def yaw_R(yaw): c, s = math.cos(yaw), math.sin(yaw); return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.]])
 
 
-HEAD_GRIP = __import__("os").environ.get("RC_HEAD_GRIP", "0") == "1"   # head-up regrasp grips the bolt head
+HEAD_GRIP = __import__("os").environ.get("RC_HEAD_GRIP", "1") == "1"   # head-up regrasp grips the bolt head
+PICK_CAP = __import__("os").environ.get("RC_PICK_CAP", "0") == "1"   # contact speed cap through approach/close/lift
+HEAD_ONLY = __import__("os").environ.get("RC_HEAD_ONLY", "1") == "1"   # with HEAD_GRIP: no shank fallback grasps
 PRESHAPE_Z = 0.30     # palm height to reach before closing the fingers to a grasp pre-shape
 CONTACT_VMAX = float(__import__("os").environ.get("RC_CONTACT_VMAX", "0.40"))  # m/s flange ceiling while tipping/standing a part: contact jolts the real arm past the twin's
 
@@ -91,7 +93,7 @@ def bolt_grasps(W, name, mode="mid"):
     s = W._opts.get("bolt_s", 0.008)
     g = p + ah * ((tp.under_head_x - s) if head_up else (tp.tip_x + W._opts.get("bolt_s_tip", 0.012)))
     ahh = unit(ah * [1, 1, 0])
-    if head_up and W._opts.get("head_grip", HEAD_GRIP):
+    if head_up and W._opts.get("head_grip", HEAD_GRIP) and tp.length >= W._opts.get("head_grip_min_len", 0.065):
         # grip the head itself, approach leaning far along the axis (shank pointing away from the palm): one wrist
         # turn leaves the bolt hanging straight down from its head instead of pivoting across the pads
         gh = p + ah * tp.head_local_x
@@ -101,6 +103,7 @@ def bolt_grasps(W, name, mode="mid"):
                 R0 = down_frame(y); Rt = tilt(R0, b)
                 if np.dot(Rt[:, 2], ahh) > 0: Rt = tilt(R0, -b)
                 gr = Grasp(gh, Rt, 0.5 * tp.across_flats); gr.pen = 0.003 * abs(beta - 60); out.append(gr)
+        if W._opts.get("head_grip_only", HEAD_ONLY): return out   # no reachable head grip: relocate (lay it down head-back)
     for beta in W._opts.get("betas", (45, 35, 55, 25, 65)):
         b = math.radians(beta)
         for y in (np.cross(ahh, UP), -np.cross(ahh, UP)):
@@ -246,6 +249,15 @@ def pick(r: Runner, name, grasps, lift=0.10, approach=0.07):
     r.grip = gr.pre
     pi, Ri = r.W.part_pose(name)
     reach(r, qp)
+    o = r.W._opts; old = o.get("speed_limit")
+    if PICK_CAP: o["speed_limit"] = min(CONTACT_VMAX, old) if old is not None else CONTACT_VMAX   # pads meet the part
+    try: return _pick_close(r, name, gr, pi, Ri, lift)
+    finally:
+        if PICK_CAP:
+            if old is None: o.pop("speed_limit", None)
+            else: o["speed_limit"] = old
+
+def _pick_close(r: Runner, name, gr, pi, Ri, lift):
     thin = r.W.part(name).shape == "washer"   # pads landing on a thin ring jolt the flange (speed stop)
     r.line(gr.palm, gr.R, allow=(name,), vmax=r.W._opts.get("washer_vdesc", 0.025) if thin else VMAX)
     r.settle()
@@ -950,13 +962,18 @@ def to_tray_standing(r: Runner, name):
         st = classify(W, name)
         if st != "standing":
             if st != "lying":   # head up / leaning: lay it down first
-                pick(r, name, bolt_grasps(W, name, "mid")); lay_down_bolt(r, name)
+                try: pick(r, name, bolt_grasps(W, name, "mid"))
+                except NoGrasp as e:   # leaning on / boxed in by another part: knock it over into the open
+                    r.log.append(str(e)); push_over(r, name, dist=0.07 + 0.04 * attempt); wait_rest(r, name); continue
+                lay_down_bolt(r, name)
             stand_up_on_table(r, name)
             if classify(W, name) != "standing": continue
         try:
             pick(r, name, stand_grasps(W, name))
         except GraspSlip as e:
             r.log.append(str(e)); wait_rest(r, name); continue
+        except NoGrasp as e:   # boxed in by other parts: knock it over into the open, stand it up again
+            r.log.append(str(e)); push_over(r, name, dist=0.07 + 0.04 * attempt); wait_rest(r, name); continue
         if r.inhand[2, 0] < math.cos(math.radians(25)):   # held well off the approach axis: put it down, retry
             if DEBUG: print(f"  stand grasp tilted {np.round(r.inhand[:3,0],2)}: laying down")
             lay_down_bolt(r, name); wait_rest(r, name); continue
