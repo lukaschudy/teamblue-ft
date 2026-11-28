@@ -88,3 +88,16 @@ def backproject(cam, uv, z):
     d = np.stack([(uv[..., 0] - K[0, 2]) / K[0, 0], (uv[..., 1] - K[1, 2]) / K[1, 1], np.ones(uv.shape[:-1])], -1) @ R.T
     lam = (np.asarray(z) - t[2]) / d[..., 2]
     return t + lam[..., None] * d
+
+def geom_channel(cam, H=360, W=640, zmax=5.0):
+    """Per-pixel log distance (m) along the viewing ray to the table plane z=0, centred: log(d / 0.5). Rays that
+    miss the table are capped at zmax. Gives the net metric scale (mm per pixel) for size-based identity."""
+    K = np.asarray(cam["K"], float); R = np.asarray(cam["R_wc"], float); t = np.asarray(cam["t_wc"], float)
+    u, v = np.meshgrid(np.arange(W) + 0.5, np.arange(H) + 0.5)
+    d = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones_like(u)], -1) @ R.T
+    lam = -t[2] / np.where(d[..., 2] < -1e-6, d[..., 2], -1e-6)
+    dist = np.clip(lam * np.linalg.norm(d, axis=-1), 0.05, zmax)
+    return np.log(dist / 0.5).astype(np.float32)
+
+def cam_from_vec(v):
+    v = np.asarray(v, float); return {"K": v[:9].reshape(3, 3), "R_wc": v[9:18].reshape(3, 3), "t_wc": v[18:21]}

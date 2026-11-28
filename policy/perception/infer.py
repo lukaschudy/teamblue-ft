@@ -13,17 +13,20 @@ FIX_CH = np.array([c for c, _ in FIX_KP]); FIX_LOC = np.array([l for _, l in FIX
 UNIQUE = list(range(16)); CH_Z = {c: l[2] for c, l in FIX_KP}
 
 def load_net(path, device):
-    net = Net(); net.load_state_dict(torch.load(path, map_location="cpu")); net.eval().to(device)
+    sd = torch.load(path, map_location="cpu"); net = Net(in_ch=sd["stem.0.weight"].shape[1], cc="cc.2.weight" in sd); net.load_state_dict(sd); net.eval().to(device)
     if device != "cpu": net = net.half()
     return net
 
 @torch.no_grad()
-def run_net(net, imgs, device, thr=0.25, topk=40):
-    x = torch.zeros(len(imgs), 3, 384, 640)
-    for i, im in enumerate(imgs): x[i, :, :360] = torch.from_numpy(np.ascontiguousarray(im)).permute(2, 0, 1).float() / 255
+def run_net(net, imgs, device, thr=0.25, topk=40, cams=None):
+    x = torch.zeros(len(imgs), net.in_ch, 384, 640)
+    for i, im in enumerate(imgs):
+        x[i, :3, :360] = torch.from_numpy(np.ascontiguousarray(im)).permute(2, 0, 1).float() / 255
+        if net.in_ch > 3: x[i, 3, :360] = torch.from_numpy(geom_channel(cams[i]) if cams is not None else np.full((360, 640), -2.5, np.float32))
     x = x.to(device)
     if device != "cpu": x = x.half()
-    seg, hm, off, z = net(x)
+    o = net(x); seg, hm, off, z = o[:4]
+    ccp = torch.softmax(o[4].float(), 1)[:, :, :180].half().cpu().numpy() if len(o) > 4 else None
     hm = torch.sigmoid(hm.float()); seg = torch.softmax(seg.float(), 1)
     keep = (F.max_pool2d(hm, 3, 1, 1) == hm) & (hm > thr); keep[:, :, 180:] = False
     out = []
@@ -41,7 +44,7 @@ def run_net(net, imgs, device, thr=0.25, topk=40):
                 zz = z[b, ZCH.index(c), v, u] / 10 if c in ZCH else CH_Z.get(c, 0.0)
                 L.append((uu, vv, float(s), float(zz), u, v))
             P[c] = L
-        out.append({"kp": P, "seg": segc[b]})
+        out.append({"kp": P, "seg": segc[b], **({"cc": ccp[b]} if ccp is not None else {})})
     return out
 
 # ------------------------------------------------------------------ cameras
@@ -131,7 +134,7 @@ def nearest(L, uv, maxd):
         if d < maxd and (best is None or d < best[0]): best = (d, k)
     return best[1] if best else None
 
-SIZE_SIG = float(os.environ.get("OPTC_SIZE_SIG", 0.0025))
+SIZE_SIG = float(os.environ.get("OPTC_SIZE_SIG", 0.0))
 FERET_BIAS = float(os.environ.get("OPTC_FERET_BIAS", 0.0))
 
 def feret_size(seg, cam, iu, iv, z, rmax=0.045):
@@ -163,7 +166,11 @@ def view_parts(det, cam, view):
     for (u, w, s, z, iu, iv) in anchors:
         pc = part_class(seg, iu, iv)
         if pc is None or pc[1] < 0.3: continue
-        probs = pc[0]; pid = PART_IDS[int(np.argmax(probs))]; kind = KIND[pid]
+        probs = pc[0]
+        if "cc" in det:  # instance identity head at the origin keypoint (3x3 mean), mixed with the seg vote
+            q = det["cc"][:, max(iv - 1, 0):iv + 2, max(iu - 1, 0):iu + 2].astype(np.float32).reshape(len(PART_IDS), -1).mean(1)
+            probs = CC_W * q / max(q.sum(), 1e-6) + (1 - CC_W) * probs
+        pid = PART_IDS[int(np.argmax(probs))]; kind = KIND[pid]
         X = backproject(cam, [u, w], z)
         d = {"pos": X, "probs": probs, "score": s, "view": view, "kind": kind}
         scale = 60 if view == "wrist" else 45
@@ -194,11 +201,14 @@ def view_parts(det, cam, view):
             else:
                 d["state"] = "flat"
                 cs = [c for c in P[KP_NUTCORNER] if math.hypot(c[0] - u, c[1] - w) < scale * 0.7]
+                Rc = PART_GEOM[pid]["af"] / 2 / math.cos(math.pi / 6)
                 if cs:
                     ang = []
                     for c in cs:
                         Y = backproject(cam, c[:2], c[3]); a = math.atan2(Y[1] - X[1], Y[0] - X[0]) - math.pi / 2
+                        if CORNER_RING and not (0.6 * Rc < math.hypot(Y[0] - X[0], Y[1] - X[1]) < 1.4 * Rc): continue  # other parts' corners
                         ang.append(6 * a)
+                if cs and ang:
                     m = math.atan2(np.mean(np.sin(ang)), np.mean(np.cos(ang))) / 6; d["yaw"] = m
         else:
             d["state"] = "flat"; d["yaw"] = 0.0
@@ -206,7 +216,23 @@ def view_parts(det, cam, view):
             F = feret_size(seg, cam, iu, iv, PART_GEOM[pid]["t"] + (X[2] - PART_GEOM[pid]["t"] / 2), 0.045)
             if F is not None: d["feret"] = F
         out.append(d)
+    # head-up bolts seated in a bore: origin hidden inside the bore, so anchor on orphan high head peaks
+    used = [(d0["pos"], d0["kind"]) for d0 in out]
+    for (u, w, s, z, iu, iv) in P[KP_HEAD]:
+        if z < ORPHAN_HEAD_Z or s < 0.5: continue
+        Hh = backproject(cam, [u, w], z)
+        if any(np.linalg.norm(p[:2] - Hh[:2]) < 0.02 for p, _ in used): continue
+        pc = part_class(seg, iu, iv, r=3)
+        if pc is None or pc[1] < 0.3: continue
+        probs = pc[0].copy(); probs[[k for k, pid in enumerate(PART_IDS) if KIND[pid] != "bolt"]] *= 0.05
+        if probs.sum() < 1e-3: continue
+        out.append({"pos": np.r_[Hh[:2], z - 0.03], "probs": probs, "score": s, "view": view, "kind": "bolt",
+                    "axis": np.r_[0.0, 0.0, 1.0], "yaw": 0.0, "state": "head_up"}); used.append((Hh, "bolt"))
     return out
+
+CORNER_RING = int(os.environ.get("OPTC_CORNER_RING", 1))
+CC_W = float(os.environ.get("OPTC_CC_W", 0.7))
+ORPHAN_HEAD_Z = float(os.environ.get("OPTC_ORPHAN_HEAD_Z", 0.08))
 
 def seat_for(pos, kind, seats):
     for sid, s in seats.items():
@@ -270,7 +296,7 @@ def fuse(dets_by_view, seats):
 # ------------------------------------------------------------------ sample-level
 def estimate(net, imgs, cams, device, side=("left", "right"), init=None, use_views=("wrist", "left", "right")):
     t0 = time.perf_counter()
-    vs = list(use_views); R = run_net(net, [imgs[v] for v in vs], device); dets = dict(zip(vs, R))
+    vs = list(use_views); R = run_net(net, [imgs[v] for v in vs], device, cams=[cams[v] for v in vs]); dets = dict(zip(vs, R))
     if device != "cpu": torch.cuda.synchronize()
     t_net = time.perf_counter() - t0
     side = [v for v in side if v in vs]
