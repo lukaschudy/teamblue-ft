@@ -447,7 +447,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                     h = dict(min(near, key=lambda x: float(np.linalg.norm(np.asarray(x["xy"]) - tr["xy"]))), kind=tr["kind"])
                     table = [x for x in table if x["id"] != h["id"]] + [h]
                 if h is None and tr["tries"] == 0:   # never touched: trust the first look (net loses unfamiliar parts)
-                    h = tr["h0"]; table = table + [h]
+                    h = dict(tr["h0"], id=f"p{90 + self.tracks.index(tr)}"); table = table + [h]
                 self.rounds.append(("unseen", tr["kind"], h is not None))
             if h is None:
                 tr["done"] = True; self.rounds.append(("done", tr["kind"])); continue
