@@ -11,14 +11,15 @@ def _rf(xy, fx):  # world xy -> robot-base frame (base at origin, x forward, y l
 
 def resolve_part(ref, dets, scene):
     """dets: [{id, kind, size, xy, state}]. Returns (id or None, n_candidates)."""
-    c = [d for d in dets if d["kind"] == ref["kind"]]
+    c = [d for d in dets if d["kind"] == ref["kind"] or (ref["kind"] == "part" and d["size"] in GOAL_SIZES.get(d["kind"], ()))]
     if ref.get("size"): c = [d for d in c if d["size"] == ref["size"]]
     if ref.get("state"): c = [d for d in c if d.get("state") == ref["state"]] or c
     if not c: return None, 0
     if ref.get("rank"):
-        g = [d for d in c if d["size"] in GOAL_SIZES[ref["kind"]]] or c  # clutter never makes a phrasing ambiguous
+        g = [d for d in c if _goal(d)] or c  # clutter never makes a phrasing ambiguous
         g = sorted(g, key=lambda d: msize(d["size"]))
-        c = [g[0] if ref["rank"] == "smallest" else g[-1] if ref["rank"] == "largest" else g[len(g) // 2]]
+        i = {"smallest": 0, "largest": -1, "second_smallest": 1, "second_largest": -2}.get(ref["rank"], len(g) // 2)
+        c = [g[i]] if -len(g) <= i < len(g) else []
     pos = ref.get("pos")
     if pos and len(c) > 1:
         anchor = {"tray": scene["tray_xy"], "robot": (0.0, 0.0), "fixture": scene["fixture_xy"]}
@@ -27,17 +28,28 @@ def resolve_part(ref, dets, scene):
         elif pos == "middle":
             c = sorted(c, key=lambda d: d["xy"][1]); c = [c[len(c) // 2]]
         else:
-            rel, a = pos.split("_"); ax = anchor[a]
-            dist = lambda d: math.hypot(d["xy"][0] - ax[0], d["xy"][1] - ax[1])
+            rel, a = pos.split("_")
+            if a in anchor:
+                ax = anchor[a]; dist = lambda d: math.hypot(d["xy"][0] - ax[0], d["xy"][1] - ax[1])
+            else:  # relative to the nearest other goal-size part of kind a
+                others = [o for o in dets if o["kind"] == a and _goal(o)] or [o for o in dets if o["kind"] == a]
+                dist = lambda d: min((math.hypot(d["xy"][0] - o["xy"][0], d["xy"][1] - o["xy"][1]) for o in others if o["id"] != d["id"]), default=1e9)
             c = [min(c, key=dist) if rel == "near" else max(c, key=dist)]
     if len(c) > 1:
-        g = [d for d in c if d["size"] in GOAL_SIZES[ref["kind"]]]
+        g = [d for d in c if _goal(d)]
         if len(g) == 1: c = g
     return (c[0]["id"] if len(c) == 1 else None), len(c)
+
+def _goal(d):
+    return d["size"] in GOAL_SIZES.get(d["kind"], ())
 
 def resolve_seat(seat, part_id, dets, scene):
     """scene["seats"]: {seat_id: (x, y)} world. Returns a seat id or None (unresolved -> goal image)."""
     if seat["kind"] == "tray": return "tray"
+    if seat["kind"] == "seat":  # the part's own seat, kind unknown at parse time
+        d = next((d for d in dets if d["id"] == part_id), None)
+        if not d or d["kind"] not in ("bolt", "nut"): return None
+        seat = {**seat, "kind": "hole" if d["kind"] == "bolt" else "hex_pocket"}
     sizes = HOLE_SIZES if seat["kind"] == "hole" else POCKET_SIZES
     prefix = "bore_m" if seat["kind"] == "hole" else "hex_m"
     ids = [prefix + s[1:] for s in sizes]
@@ -48,7 +60,12 @@ def resolve_seat(seat, part_id, dets, scene):
         return prefix + d["size"][1:] if d and d["size"] in sizes else None
     if seat.get("rank"):
         s = sorted(ids, key=lambda i: int(i.split("_m")[1]))
-        return {"smallest": s[0], "largest": s[-1], "middle": s[1]}[seat["rank"]]
+        return {"smallest": s[0], "largest": s[-1], "middle": s[1], "second_smallest": s[1], "second_largest": s[-2]}[seat["rank"]]
+    if seat.get("pos") in ("left", "right"):
+        by_y = sorted(ids, key=lambda i: scene["seats"][i][1])  # robot frame: +y is left
+        y = [scene["seats"][i][1] for i in by_y]
+        if (y[-1] - y[-2] if seat["pos"] == "left" else y[1] - y[0]) < 0.02: return None  # no clear side -> goal image
+        return by_y[-1] if seat["pos"] == "left" else by_y[0]
     if seat.get("pos"):
         by_dist = sorted(ids, key=lambda i: math.hypot(*scene["seats"][i]))  # distance from the robot base
         return {"near_robot": by_dist[0], "middle": by_dist[1], "far_robot": by_dist[-1]}[seat["pos"]]
@@ -56,11 +73,28 @@ def resolve_seat(seat, part_id, dets, scene):
     if d and d["kind"] != "washer" and d["size"] in sizes: return prefix + d["size"][1:]
     return None
 
+def _expand(spec, dets, scene):
+    """quant=all -> one goal per matching goal-size part (smallest first); returns [(spec_index, goal, part_id or None, n)]."""
+    out = []
+    for si, g in enumerate(spec["goals"]):
+        ref = g["part"]
+        if ref.get("quant") == "all":
+            base = {k: v for k, v in ref.items() if k != "quant"}
+            c = [d for d in dets if (d["kind"] == base["kind"] or base["kind"] == "part") and _goal(d)
+                 and (not base.get("size") or d["size"] == base["size"]) and (not base.get("state") or d.get("state") == base["state"])]
+            if g.get("seat", {}).get("kind") == "hole": c = [d for d in c if d["kind"] == "bolt"]
+            if g.get("seat", {}).get("kind") == "hex_pocket": c = [d for d in c if d["kind"] == "nut"]
+            for d in sorted(c, key=lambda d: msize(d["size"])):
+                out.append((si, {**g, "part": {"kind": d["kind"], "size": d["size"]}}, d["id"], 1))
+            if not c: out.append((si, g, None, 0))
+        else:
+            pid, n = resolve_part(ref, dets, scene); out.append((si, g, pid, n))
+    return out
+
 def ground(spec, dets, scene):
     goals, unresolved = [], []
-    for g in spec["goals"]:
-        pid, n = resolve_part(g["part"], dets, scene)
-        out = {"part": pid}
+    for si, g, pid, n in _expand(spec, dets, scene):
+        out = {"part": pid, "spec_index": si}
         if pid is None: unresolved.append(("part", canon_part(g["part"]), n))
         if g.get("seat"):
             out["seat"] = resolve_seat(g["seat"], pid, dets, scene)
@@ -72,7 +106,7 @@ def ground(spec, dets, scene):
         goals.append(out)
     used = {x for g in goals for x in (g.get("part"), g.get("on"))}
     kinds = {g["part"]["kind"] for g in spec["goals"]}
-    decoys = [d["id"] for d in dets if d["kind"] in kinds and d["id"] not in used and d["size"] in GOAL_SIZES[d["kind"]]]
+    decoys = [d["id"] for d in dets if (d["kind"] in kinds or "part" in kinds) and d["id"] not in used and _goal(d)]
     return {"goals": goals, "decoys": decoys, "unresolved": unresolved, "ordered": spec["ordered"]}
 
 def fuse(grounded, seat_scores, dets, margin=0.08, min_score=0.15):

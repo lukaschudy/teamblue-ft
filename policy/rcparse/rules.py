@@ -6,10 +6,15 @@ RANKW = {"smaller": "smallest", "smallest": "smallest", "shorter": "smallest", "
          "thinner": "smallest", "thinnest": "smallest", "small": "smallest", "tiniest": "smallest", "tiny": "smallest", "narrowest": "smallest", "narrower": "smallest",
          "larger": "largest", "largest": "largest", "longer": "largest", "longest": "largest", "bigger": "largest",
          "biggest": "largest", "big": "largest", "widest": "largest", "wider": "largest", "large": "largest", "thicker": "largest", "thickest": "largest",
-         "middle-sized": "middle", "medium": "middle", "medium-sized": "middle", "mid-sized": "middle"}
-KINDW = {"bolt": "bolt", "bolts": "bolt", "screw": "bolt", "nut": "nut", "nuts": "nut", "washer": "washer", "washers": "washer"}
-SEATW = {"tray": "tray", "hole": "hole", "holes": "hole", "bore": "hole", "pocket": "hex_pocket", "pockets": "hex_pocket"}
-NUMW = {"both": 2, "two": 2, "three": 3, "all": 0}
+         "middle-sized": "middle", "medium": "middle", "medium-sized": "middle", "mid-sized": "middle",
+         "long": "largest", "short": "smallest", "second-largest": "second_largest", "second-smallest": "second_smallest"}
+KINDW = {"bolt": "bolt", "bolts": "bolt", "screw": "bolt", "nut": "nut", "nuts": "nut", "washer": "washer", "washers": "washer",
+         "part": "part", "parts": "part", "piece": "part", "pieces": "part", "item": "part", "items": "part", "component": "part", "components": "part"}
+SEATW = {"tray": "tray", "hole": "hole", "holes": "hole", "bore": "hole", "pocket": "hex_pocket", "pockets": "hex_pocket",
+         "fixture": "seat", "seat": "seat", "seats": "seat", "slot": "seat", "slots": "seat", "spot": "seat", "spots": "seat"}
+NUMW = {"both": 2, "two": 2, "three": 3, "all": 0, "each": 0, "every": 0}
+PLURAL = {"bolts", "nuts", "washers", "parts", "pieces", "items", "components"}
+SEAT_DET = {"its", "their", "the", "a", "matching", "own", "correct", "right", "proper", "same"}
 PICKUP = {"pick", "grab", "take", "get", "lift"}
 ON_PREP = {"onto", "on", "over", "around", "of", "along", "down"}
 
@@ -17,6 +22,14 @@ def _norm(t):
     t = " " + t.lower().strip().rstrip(".?!") + " "
     t = t.replace("×", "x").replace("’", "'")
     t = re.sub(r"\bm(\d\d)\s*x\s*\d+\b", r"m\1", t)
+    t = re.sub(r"\b(?:parts|storage|parts storage) tray\b", "tray", t)
+    t = re.sub(r"\b(all|each|both) of the\b", r"\1 the", t)
+    t = re.sub(r"\bsecond[- ](?:largest|biggest|longest|widest)\b", "second-largest", t)
+    t = re.sub(r"\bsecond[- ](?:smallest|shortest|tiniest|narrowest)\b", "second-smallest", t)
+    t = re.sub(r"\bhex(?:agonal|-shaped| shaped)?[- ](?:holes?|recess(?:es)?|sockets?|slots?)\b", "pocket", t)
+    t = re.sub(r"^\s*(?:last|lastly|finally)\s*,?\s*(.*?)\s*[.;]\s*first\s*,?\s*(.*?)\s*$", r" \2 then \1 ", t)
+    t = re.sub(r"\bstart(?:ing)? with\b", "put", t)
+    t = re.sub(r"(?:,\s*)?(?:and )?(?:finish|end)(?:ing)? with\b", " then put", t)
     t = re.sub(r"(\d+)\s*-?\s*mm(?:[- ]long)?\b", r"\1mm", t)
     t = re.sub(r"\. (?=\w)", " ; ", t)
     t = re.sub(r"\b(that|which|it|what)'s\b", r"\1 is", t)
@@ -41,12 +54,34 @@ def _norm(t):
     t = re.sub(r"\bhex(?:agonal)?[- ](?:pocket|recess|socket)s?\b|\bpockets?\b", "pocket", t)
     t = re.sub(r"\bpick (\w+ )?up\b|\bpick up\b", "pick", t)
     t = re.sub(r"\b(?:could|can|would) you (?:please )?|\bplease\b|\byour task\s*:|\bnext to\b", " ", t)
+    t = re.sub(r"\b(its|their|the) (?:places?|spots?|positions?|locations?)(?= (?:in|on|at) the fixture|\s*$|\s*[,;])", r"\1 seat", t)
+    t = re.sub(r"\b(seats?|slots?|spots?) (?:in|on|at) the fixture\b", r"\1", t)
+    t = re.sub(r"\bwhere (?:it|they) (?:belongs?|goes|go|fits?)(?: in| on| at)?(?: the fixture)?\b", " in their seat", t)
+    t = re.sub(r"\bboth (?=the [\w-]+ (?:[\w-]+ )?and )", "", t)
+    t = re.sub(r"\b(nearest|closest|nearer|closer|farthest|furthest|farther|further)(?: to| from)? you\b", r"\1 the robot", t)
+    t = re.sub(r"\bthe (nearest|closest|farthest|furthest) (hole|pocket|bolt|nut|washer) (to|from) the (robot|tray|fixture)\b", r"the \2 \1 \3 the \4", t)
+    t = re.sub(r"\bthe right (hole|pocket)\b", r"the correct \1", t)
+    t = re.sub(r"\bthe (left|right)(?:most|-most|-hand)? (hole|pocket)\b", r"the \2 on the \1", t)
+    t = re.sub(r"\bthe (left|right)(?:most|-most|-hand) (hole|pocket)\b", r"the \2 on the \1", t)
+    t = re.sub(r"\bon the far (left|right)\b", r"on the \1", t)
+    t = re.sub(r"(?:,| and| but)? leave [^;]*? (?:alone|where (?:it|they) (?:is|are)|untouched|in place|as (?:it|they) (?:is|are))\b", " ", t)
+    t = re.sub(r"(?:[,;]| and| but)? (?:ignore|don't touch|do not touch|don't move|do not move|without touching|without moving)\b[^;]*", " ", t)
+    t = re.sub(r"\s*,\s*not the [^,;]*?\s*,", " ", t)
+    t = re.sub(r",? (?:but )?not the [^,;]*?(?=\s*[,;]|\s*$)", " ", t)
+    t = _ellipsis(t)
     t = re.sub(r"\s*([,;:])\s*", r" \1 ", t)
     t = re.sub(r"(\w)'s\b", r"\1 's", t)
     return " " + re.sub(r"\s+", " ", t).strip() + " "
 
+def _ellipsis(t):
+    def dest(m):
+        prev = re.findall(r"\b(tray|hole|pocket|seat|fixture)s?\b", t[:m.start()])
+        return f" put {m.group(1)} " + ("in the tray" if prev and prev[-1] == "tray" else "in its seat")
+    t = re.sub(r"\bdo the same (?:with|for) (the [\w-]+(?: (?:bolt|nut|washer|one))?)", dest, t)
+    return re.sub(r"(?:,\s*)?(?:\band )?\b(the [\w-]+(?: (?:bolt|nut|washer|one))?) (?:as well|too)\b", dest, t)
+
 POS_RE = re.compile(r" (?:that is |which is |the one )?(nearer|nearest|closer|closest|farther|farthest|further|furthest)"
-                    r"(?: (?:away )?(?:from|to))? the (tray|robot(?: base)?|base|fixture) ")
+                    r"(?: (?:away )?(?:from|to))? the (tray|robot(?: base)?|base|fixture|bolt|nut|washer) ")
 SIDE_RE = re.compile(r" (?:that is |which is )?(?:on the |to the |from the |at the )(left|right)(?: side| hand side)? ")
 STATE_REL = re.compile(r" (bolt|nut|washer) (?:that|which) (?:is )?(standing|stands|upright|leaning|leans|lying|lies|resting|rests)"
                        r"((?: up| upright| flat| on (?:its|a|an|one of its) (?:head|edge|side|flat)s?| against the fixture)*) ")
@@ -78,7 +113,7 @@ def chunk(t):
     toks = t.split()
     # part NPs: [det] [mods]* head [post]*
     out, i = [], 0
-    DET = {"the", "a", "an", "that", "this", "same", "its", "their", "both", "all", "three", "two", "other"}
+    DET = {"the", "a", "an", "that", "this", "same", "its", "their", "both", "all", "three", "two", "other", "each", "every"}
     def mods_to(d, words, head_kind):
         for w in words:
             if w in RANKW: d["rank"] = RANKW[w]
@@ -97,8 +132,9 @@ def chunk(t):
             elif w in ("own", "matching", "its", "their"): d["own"] = True
     while i < len(toks):
         w = toks[i]
-        is_seat = w in SEATW and not (w == "tray" and i + 1 < len(toks) and toks[i + 1] == "floor")
-        is_part = w in KINDW or w in ("it", "one", "them") or (re.fullmatch(r"m\d\d", w) and (i + 1 == len(toks) or toks[i + 1] not in KINDW and toks[i + 1] not in SEATW))
+        is_seat = w in SEATW and not (w == "tray" and i + 1 < len(toks) and toks[i + 1] == "floor") and \
+            not (SEATW[w] == "seat" and w != "fixture" and not (out and out[-1] in SEAT_DET))
+        is_part = w in KINDW or w in ("it", "one", "them") or (re.fullmatch(r"m\d\d", w) and (i + 1 == len(toks) or toks[i + 1] not in KINDW and toks[i + 1] not in SEATW and toks[i + 1] != "one"))
         if not (is_seat or is_part):
             out.append(w); i += 1; continue
         # collect pre-modifiers backwards from out
@@ -117,7 +153,7 @@ def chunk(t):
             i += 1
             post = toks[i:]
             if post and post[0].startswith("@pos="):
-                d["pos"] = {"near_robot": "near_robot", "far_robot": "far_robot", "middle": "middle"}.get(post[0][5:]); i += 1
+                d["pos"] = {"near_robot": "near_robot", "far_robot": "far_robot", "middle": "middle", "left": "left", "right": "right"}.get(post[0][5:]); i += 1
             m = re.match(r"(?:that |which )?(?:matches|matching|fits|fit|for|sized for|of)( its| their)?( own)? size ", " ".join(toks[i:]) + " ")
             m2 = re.match(r"(?:that |which )?(?:matches|matching|fits|fit|sized for|for|meant for) (it|them) ", " ".join(toks[i:]) + " ")
             m3 = re.match(r"(?:that |which )?(?:matches|matching|fits|fit|sized for|for|meant for|of) (?=the |that |this )", " ".join(toks[i:]) + " ")
@@ -145,7 +181,7 @@ def chunk(t):
         i += 1
         while i < len(toks) and (toks[i].startswith("@pos=") or toks[i].startswith("@st=")):
             mods_to(d, [toks[i]], d["kind"]); i += 1
-        if w in ("bolts", "nuts", "washers") and "num" not in d: d["num"] = 0
+        if w in PLURAL and "num" not in d: d["num"] = 0
         out.append(add(d).strip())
     return out, refs
 
@@ -154,7 +190,7 @@ def chunk_tokens(toks):
 
 def _clean(d):
     if d is None: return None
-    return {k: d[k] for k in ("kind", "size", "rank", "pos", "state") if d.get(k)}
+    return {k: d[k] for k in ("kind", "size", "rank", "pos", "state", "quant") if d.get(k)}
 
 BOUND = {",", ";", "then", "and", "finally", "next", "afterwards", "before", "after", "once", "first", "while"}
 
@@ -209,7 +245,7 @@ def parse(text):
                     return mnt
             return mentions[-1] if mentions else Ref(kind="bolt")
         if d.get("one"):
-            d["kind"] = kinds_seen[-1] if kinds_seen else "bolt"
+            d["kind"] = kinds_seen[-1] if kinds_seen else (None if d.get("size") else "bolt")
         if d.get("kind") and (d.get("coref") or len(_clean(d)) == 1) and not d.get("num"):
             for mnt in reversed(mentions):
                 if mnt.get("kind") == d["kind"]:
@@ -231,8 +267,7 @@ def parse(text):
                 continue
             if r.get("kind") is None and r.get("size") and not r.get("pron"):
                 sz = r["size"]
-                cands = [k for k in ("bolt", "nut", "washer") if sz in GOAL_SIZES[k]]
-                r = Ref(r); r["kind"] = cands[0] if len(cands) == 1 else None
+                r = Ref(r); r["kind"] = "part"
             if subj is None and prev not in ON_PREP | {"through", "with", "under"} and not (prev == "in" and fr.get("shared") is None and False):
                 subj = resolve(r); subj_tok = idx
                 if subj.get("kind"): kinds_seen.append(subj["kind"])
@@ -286,8 +321,11 @@ def parse(text):
         expanded = []
         for s in subjects:
             n = s.get("num")
-            if n is not None and s.get("kind"):
-                ranks = ["smallest", "largest"] if n in (0, 2) else ["smallest", "middle", "largest"]
+            if n == 0 and s.get("kind"):
+                expanded.append(Ref(kind=s["kind"], quant="all", **{k: s[k] for k in ("size", "state") if s.get(k)}))
+            elif n is not None and s.get("kind"):
+                ranks = {None: ["smallest", "largest"], "smallest": ["smallest", "second_smallest"], "largest": ["largest", "second_largest"]}.get(s.get("rank"), ["smallest", "largest"]) \
+                    if n == 2 else ["smallest", "middle", "largest"]
                 expanded += [Ref(kind=s["kind"], rank=rk) for rk in ranks]
             else:
                 expanded.append(s)
@@ -344,9 +382,18 @@ def parse(text):
         out = out[k:] + out[:k]
     spec = {"goals": [], "ordered": ordered}
     for g in out:
-        goal = {"part": _clean(g["part"]) or {"kind": "bolt"}}
-        if goal["part"].get("kind") is None: goal["part"]["kind"] = "bolt"
+        goal = {"part": _clean(g["part"]) or {"kind": "part"}}
         if g.get("seat"): goal["seat"] = {k: v for k, v in g["seat"].items() if v}
+        sk = goal.get("seat", {}).get("kind")
+        if goal["part"].get("kind") in (None, "part"):
+            k = "part"
+            if sk == "hole": k = "washer" if goal["part"].get("size") == "M33" else "bolt"
+            elif sk == "hex_pocket": k = "nut"
+            elif g.get("pose") or (g.get("on") and sk): k = "bolt"
+            elif g.get("on"): k = "washer"
+            goal["part"] = {"kind": k, **{x: v for x, v in goal["part"].items() if x != "kind"}}
+        if sk == "seat" and goal["part"]["kind"] in ("bolt", "nut"):
+            goal["seat"]["kind"] = "hole" if goal["part"]["kind"] == "bolt" else "hex_pocket"
         if g.get("on"): goal["on"] = _clean(g["on"])
         if g.get("pose"): goal["pose"] = "standing"
         if goal.get("seat") or goal.get("on"):

@@ -11,8 +11,9 @@ goal = {"part":PART,"seat":SEAT,"on":PART,"pose":"standing"}; omit keys that do 
 - washer over a hole: {"part":{"kind":"washer"},"seat":{"kind":"hole",...qualifier}}.
 - bolt through the washer into a hole: two goals, the washer over the hole and {"part":BOLT,"seat":{"kind":"hole"},"on":{"kind":"washer"}}.
 - washer onto a standing bolt: {"part":{"kind":"washer"},"on":BOLT} with no seat.
-PART = {"kind":bolt|nut|washer,"size":M12..M36,"rank":smallest|largest|middle,"pos":near_tray|far_tray|near_robot|far_robot|near_fixture|far_fixture|left|right|middle,"state":standing|lying|leaning|on_edge}
-SEAT = {"kind":tray|hole|hex_pocket,"for":PART (the seat matching another part),"size":M16..M36,"rank":smallest|largest|middle,"pos":middle|near_robot|far_robot}
+PART = {"kind":bolt|nut|washer|part,"size":M12..M36,"rank":smallest|largest|middle|second_smallest|second_largest,"pos":near_tray|far_tray|near_robot|far_robot|near_fixture|far_fixture|left|right|middle|near_bolt|far_bolt|near_nut|far_nut|near_washer|far_washer,"state":standing|lying|leaning|on_edge,"quant":all}
+SEAT = {"kind":tray|hole|hex_pocket|seat,"for":PART (the seat matching another part),"size":M16..M36,"rank":smallest|largest|middle|second_smallest|second_largest,"pos":middle|near_robot|far_robot|left|right}
+kind "part" = the kind is not stated ("the M24 one"); seat "seat" = that part's own fixture seat ("its place in the fixture"); a stated bolt/nut going "into the fixture" uses hole/hex_pocket. quant "all" = every such part ("all the nuts", "each bolt"). Ignore parts the instruction says to leave alone.
 Sizes: smaller/shorter -> rank smallest, larger/longer/bigger -> largest. Bolt lengths 50/70/100 mm = M16/M24/M30; holes 20/28/35 mm = M16/M24/M30; hex pockets 41/51/60 mm = M24/M30/M36.
 "state" describes how a part is lying now (the standing bolt, the leaning bolt). Pronouns (it, that bolt) repeat the referred part's description. "both bolts" = two goals (smallest, largest)."""
 

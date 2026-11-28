@@ -1,5 +1,5 @@
 """Character NFA for the goal-spec JSON (compact, fixed key order, optional keys omitted)."""
-from .schema import KINDS, SIZES, RANKS, PART_POS, STATES, SEAT_KINDS, SEAT_POS
+from .schema import PART_KINDS, QUANTS, SIZES, RANKS, PART_POS, STATES, SEAT_KINDS, SEAT_POS
 
 class NFA:
     def __init__(self):
@@ -31,8 +31,8 @@ def opt(x): return ("opt", x)
 def enum(vals): return alt(*[lit(f'"{v}"') for v in vals])
 def field(name, val): return opt(seq(lit(f',"{name}":'), val))
 
-PART = seq(lit('{"kind":'), enum(KINDS), field("size", enum(SIZES)), field("rank", enum(RANKS)),
-           field("pos", enum(PART_POS)), field("state", enum(STATES)), lit("}"))
+PART = seq(lit('{"kind":'), enum(PART_KINDS), field("size", enum(SIZES)), field("rank", enum(RANKS)),
+           field("pos", enum(PART_POS)), field("state", enum(STATES)), field("quant", enum(QUANTS)), lit("}"))
 SEAT = seq(lit('{"kind":'), enum(SEAT_KINDS), field("for", PART), field("size", enum(SIZES)), field("rank", enum(RANKS)),
            field("pos", enum(SEAT_POS)), lit("}"))
 GOAL = seq(lit('{"part":'), PART, field("seat", SEAT), field("on", PART), field("pose", enum(["standing"])), lit("}"))

@@ -1,7 +1,8 @@
 """Spec-level checks mirroring the engine's goal rules (tabletop._parse_goal / _check_fit / _check_stacks)."""
 from .schema import KIT, HOLE_SIZES, POCKET_SIZES, canon_part
 
-SEAT_OK = {"bolt": {"tray", "hole"}, "nut": {"tray", "hex_pocket"}, "washer": {"tray", "hole"}}
+SEAT_OK = {"bolt": {"tray", "hole"}, "nut": {"tray", "hex_pocket"}, "washer": {"tray", "hole"}, "part": {"tray", "seat"}}
+ALL_SIZES = {s for v in KIT.values() for s in v}
 
 def errors(spec):
     errs = []
@@ -14,7 +15,8 @@ def errors(spec):
     for g in goals:
         p, seat, on = g["part"], g.get("seat"), g.get("on")
         k = p["kind"]
-        if p.get("size") and p["size"] not in KIT[k]: errs.append(f"no {p['size']} {k} in the kit")
+        if p.get("size") and p["size"] not in KIT.get(k, ALL_SIZES): errs.append(f"no {p['size']} {k} in the kit")
+        if k == "part" and (on or g.get("pose")): errs.append("unstated kind in a stack or pose goal")
         if not seat and not on: errs.append("goal without seat or on")
         if g.get("pose") and (k != "bolt" or not seat or seat["kind"] != "tray"): errs.append("pose standing only for a bolt in the tray")
         if seat:

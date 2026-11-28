@@ -4,7 +4,8 @@ Spec    = {"goals": [Goal, ...], "ordered": bool}       goals listed in the orde
 Goal    = {"part": PartRef, "seat"?: SeatRef, "on"?: PartRef, "pose"?: "standing"}
           engine forms: {part, seat} | {part, seat: tray, pose: standing} | {part: bolt, seat: hole, on: washer}
                         | {part: washer, on: bolt}
-PartRef = {"kind", "size"?, "rank"?, "pos"?, "state"?}  referring expression for one part on the table
+PartRef = {"kind", "size"?, "rank"?, "pos"?, "state"?, "quant"?}  referring expression for one part on the table
+          kind "part" = kind not stated; quant "all" = every goal-size part matching the ref (one goal each)
 SeatRef = {"kind", "for"?, "size"?, "rank"?, "pos"?}    referring expression for one fixture seat
           kind hole/hex_pocket with no qualifier = the part's own (matching) seat; "for" = the seat matching
           another part ("the hole that matches the smaller bolt"); size = nominal M-size of the seat.
@@ -16,13 +17,16 @@ import copy, json
 
 KINDS = ["bolt", "nut", "washer"]
 SIZES = ["M12", "M16", "M20", "M24", "M30", "M33", "M36"]
-RANKS = ["smallest", "largest", "middle"]
-PART_POS = ["near_tray", "far_tray", "near_robot", "far_robot", "near_fixture", "far_fixture", "left", "right", "middle"]
+RANKS = ["smallest", "largest", "middle", "second_smallest", "second_largest"]
+PART_POS = ["near_tray", "far_tray", "near_robot", "far_robot", "near_fixture", "far_fixture", "left", "right", "middle",
+            "near_bolt", "far_bolt", "near_nut", "far_nut", "near_washer", "far_washer"]
 STATES = ["standing", "lying", "leaning", "on_edge"]
-SEAT_KINDS = ["tray", "hole", "hex_pocket"]
-SEAT_POS = ["middle", "near_robot", "far_robot"]
+PART_KINDS = KINDS + ["part"]           # "part" = kind not stated ("the M24 one", "all the parts")
+QUANTS = ["all"]
+SEAT_KINDS = ["tray", "hole", "hex_pocket", "seat"]  # "seat" = the part's own fixture seat, kind unknown ("its place in the fixture")
+SEAT_POS = ["middle", "near_robot", "far_robot", "left", "right"]
 POSES = ["standing"]
-PART_KEYS = ["kind", "size", "rank", "pos", "state"]
+PART_KEYS = ["kind", "size", "rank", "pos", "state", "quant"]
 SEAT_KEYS = ["kind", "for", "size", "rank", "pos"]
 GOAL_KEYS = ["part", "seat", "on", "pose"]
 
@@ -43,7 +47,7 @@ def _ref_schema(keys, enums, nested=None):
         props.update(nested)
     return {"type": "object", "properties": props, "required": ["kind"], "additionalProperties": False}
 
-PART_SCHEMA = _ref_schema(PART_KEYS, {"kind": KINDS, "size": SIZES, "rank": RANKS, "pos": PART_POS, "state": STATES})
+PART_SCHEMA = _ref_schema(PART_KEYS, {"kind": PART_KINDS, "size": SIZES, "rank": RANKS, "pos": PART_POS, "state": STATES, "quant": QUANTS})
 SEAT_SCHEMA = _ref_schema(SEAT_KEYS, {"kind": SEAT_KINDS, "size": SIZES, "rank": RANKS, "pos": SEAT_POS},
                           {"for": PART_SCHEMA})
 GOAL_SCHEMA = {"type": "object", "properties": {"part": PART_SCHEMA, "seat": SEAT_SCHEMA, "on": PART_SCHEMA,
@@ -75,7 +79,7 @@ def canonical(spec):
                 seat["for"] = canon_part(seat["for"])
                 if seat["for"] == part:
                     del seat["for"]
-            if seat["kind"] in ("hole", "hex_pocket") and seat.get("size") and seat.get("size") == part.get("size") \
+            if seat["kind"] in ("hole", "hex_pocket", "seat") and seat.get("size") and seat.get("size") == part.get("size") \
                     and part["kind"] != "washer":
                 del seat["size"]
             if seat["kind"] == "tray":
@@ -94,7 +98,7 @@ def key(x):
 # ---------------------------------------------------------------- gold label DSL
 # goals separated by ";", optional "ORD" prefix:  PART > SEAT [on PART] [standing]  |  PART on PART
 # PART: kind[k=v,...] keys s=size r=rank p=pos st=state;  SEAT: tray | hole[...] | hex[...] (keys + for=PART)
-_SHORT = {"s": "size", "r": "rank", "p": "pos", "st": "state", "for": "for"}
+_SHORT = {"s": "size", "r": "rank", "p": "pos", "st": "state", "q": "quant", "for": "for"}
 
 def _split_top(s, sep):
     out, depth, cur = [], 0, ""
