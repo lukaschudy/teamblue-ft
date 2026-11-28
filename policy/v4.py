@@ -376,7 +376,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 rec, info = imagine_goal(env, self.survey_q, remaining - 20, budget_s=budget)
             except Exception:
                 traceback.print_exc(); rec, info = [], dict(err="twin build")
-            self.rounds.append((tr["kind"], tr["tries"], {k: info.get(k) for k in ("success", "steps", "err", "wall")}))
+            self.rounds.append((tr["kind"], tr["tries"], {k: info.get(k) for k in ("success", "steps", "err", "wall", "stop")}))
             print(f"[v4r] step {step} goal {g} try {tr['tries']} -> {self.rounds[-1][2]}", flush=True)
             if rec and not info.get("stop") and (info.get("success") or info.get("err") is None):
                 return rec
@@ -404,7 +404,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         for dq, _ in acts:
             self.q_cmd += np.clip(np.asarray(dq, float), -0.05, 0.05)
         self.t_act += time.time() - t0
-        if not acts:
-            return {"type": "joint_delta", "values": [0.0] * 6, "gripper": 1.0}
+        if not acts:   # finished: hold (whole chunks keep the remaining /act calls cheap)
+            acts = [(np.zeros(6), 1.0)] * 16
         return {"type": "action_chunk", "actions": [
             {"type": "joint_delta", "values": [float(x) for x in dq], "gripper": float(g)} for dq, g in acts]}
