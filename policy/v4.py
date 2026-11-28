@@ -272,9 +272,10 @@ def net_hyps(obs, side=True):
                  im.get("right") if side else None)
     if E["fixture"] is None:
         return None
-    hyps = []
+    hyps = []; seated = []
     for p in E["parts"]:
         if p.get("seat"):
+            seated.append((p["kind"], p["seat"], float(p["conf"])))
             continue
         st = NET_STATE.get(p["state"], p["state"]); y = p["yaw"]
         d = np.asarray(p.get("dir", (math.cos(y), math.sin(y))), float)
@@ -282,7 +283,7 @@ def net_hyps(obs, side=True):
             d = -d
         hyps.append(dict(id=f"p{len(hyps)}", kind=p["kind"], state=st, xy=np.asarray(p["xy"], float), dir=d, yaw=y,
                          blob=dict(area=1000.0 * p["conf"], conf=p["conf"], z=p["z"])))
-    return E["fixture"], hyps, E["ms"]
+    return E["fixture"], hyps, E["ms"], seated
 
 
 class ClassicalPolicyV4R(ClassicalPolicyV4):
@@ -322,11 +323,12 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         print(f"[v4r] loaded, net perception {self.use_net}, survey steps {len(self.survey)}", flush=True)
 
     def perceive(self, obs):
+        self.seated = []
         if getattr(self, "use_net", False):
             try:
                 out = net_hyps(obs, side=self.net_gpu or self.t_act < 25.0)   # CPU fallback: wrist only late on
                 if out is not None:
-                    fixture, hyps, ms = out
+                    fixture, hyps, ms, self.seated = out
                     print(f"[v4r] net {ms:.0f} ms fixture {np.round(fixture, 4)} parts "
                           f"{[(h['kind'], h['state'], np.round(h['xy'], 3).tolist()) for h in hyps]}", flush=True)
                     return tuple(fixture), hyps
@@ -373,6 +375,17 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             if tr["done"]:
                 continue
             h = byid[tr["goal"]["part"]] if first else self._find(table, tr["kind"], tr["xy"], ())
+            seat = tr["goal"].get("seat")
+            if not first and seat and any(k == tr["kind"] and st == seat for k, st, _ in self.seated):
+                tr["done"] = True; self.rounds.append(("verified", tr["kind"], seat)); continue
+            if h is None and not first:   # no positive seat evidence: a near part of another kind (misread), else last seen
+                near = [x for x in table if float(np.linalg.norm(np.asarray(x["xy"]) - tr["xy"])) < 0.03]
+                if near:
+                    h = dict(min(near, key=lambda x: float(np.linalg.norm(np.asarray(x["xy"]) - tr["xy"]))), kind=tr["kind"])
+                    table = [x for x in table if x["id"] != h["id"]] + [h]
+                elif tr.get("h") is not None and tr["tries"] < self.MAX_TRIES:
+                    h = dict(tr["h"], id=f"s{len(table)}"); table = table + [h]
+                self.rounds.append(("unseen", tr["kind"], h is not None))
             if h is None:
                 tr["done"] = True; self.rounds.append(("done", tr["kind"])); continue
             if tr["tries"] >= self.MAX_TRIES or remaining < 150 or self.t_act > self.ACT_BUDGET_S:
@@ -384,7 +397,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                     g["on"] = o["id"]
                 elif "seat" not in g:
                     continue
-            tr["tries"] += 1; tr["xy"] = np.asarray(h["xy"])
+            tr["tries"] += 1; tr["xy"] = np.asarray(h["xy"]); tr["h"] = dict(h)
             try:
                 sel = select(table if not first else hyps, [g])
                 env = build_twin(sel, [g], fixture, q)
