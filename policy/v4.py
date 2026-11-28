@@ -183,7 +183,7 @@ SEAT_PART = {"hex_m24": "nut_m24", "hex_m30": "nut_m30", "hex_m36": "nut_m36",
              "bore_m16": "bolt_m16x50", "bore_m24": "bolt_m24x70", "bore_m30": "bolt_m30x100"}
 
 
-def check_goal_seats(goals, filled, hyps=()):
+def check_goal_seats(goals, filled, hyps=(), seated_now=()):
     """Retarget a parsed fixture seat that is empty in the goal views to the one unclaimed goal-filled seat of its type."""
     if not filled:
         return goals
@@ -199,6 +199,16 @@ def check_goal_seats(goals, filled, hyps=()):
             h = next((h for h in hyps if h["id"] == g["part"]), None)   # its size was misread: use the seat's part
             if h is not None and h["kind"].split("_")[0] == SEAT_PART[c[0]].split("_")[0] and not g.get("on"):
                 h["kind"] = SEAT_PART[c[0]]
+    used = {g["part"] for g in goals} | {g["on"] for g in goals if g.get("on")}
+    for f in sorted(filled - claimed - {st for _, st, _ in seated_now}):   # goal-filled seat no parsed goal took (its part's size was misread): closest size
+        kind = SEAT_PART[f].split("_")[0]
+        size = int(f.split("_m")[1])
+        c = [h for h in hyps if h["kind"].split("_")[0] == kind and h["id"] not in used and h.get("state") != "seated"]
+        if not c:
+            continue
+        h = min(c, key=lambda h: (abs(_size(h["kind"]) - size), -_size(h["kind"])))
+        print(f"[v5] goal image: fill {f} with {h['id']} ({h['kind']})", flush=True)
+        goals.append(dict(part=h["id"], seat=f)); used.add(h["id"]); claimed.add(f); h["kind"] = SEAT_PART[f]
     return goals
 
 
@@ -413,13 +423,13 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             goals = resolve_goals(obs.get("instruction", ""), hyps, fixture, map_goals(spec, hyps))
             filled = goal_seats(obs) if self.use_net else set()
             print(f"[v5] goal-image seats {sorted(filled)}", flush=True)
-            goals = check_goal_seats(goals, filled, hyps)
+            goals = check_goal_seats(goals, filled, hyps, self.seated)
             base = {g["on"] for g in goals if g.get("on")}
             goals = sorted(goals, key=lambda g: 0 if g["part"] in base else 1)
             byid = {h["id"]: h for h in hyps}
             self.tracks = [dict(goal=g, kind=byid[g["part"]]["kind"], xy=np.asarray(byid[g["part"]]["xy"]),
                                 on_kind=byid[g["on"]]["kind"] if g.get("on") in byid else None,
-                                tries=0, done=False) for g in goals if g["part"] in byid]
+                                tries=0, done=False, h0=dict(byid[g["part"]])) for g in goals if g["part"] in byid]
         else:
             fixture = self.fix0; hyps = reinterpret(self.spec, hyps)
         table = [h for h in hyps if on_table(h, fixture)]
@@ -436,6 +446,8 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 if near:
                     h = dict(min(near, key=lambda x: float(np.linalg.norm(np.asarray(x["xy"]) - tr["xy"]))), kind=tr["kind"])
                     table = [x for x in table if x["id"] != h["id"]] + [h]
+                if h is None and tr["tries"] == 0:   # never touched: trust the first look (net loses unfamiliar parts)
+                    h = tr["h0"]; table = table + [h]
                 self.rounds.append(("unseen", tr["kind"], h is not None))
             if h is None:
                 tr["done"] = True; self.rounds.append(("done", tr["kind"])); continue
