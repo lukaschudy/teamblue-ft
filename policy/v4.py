@@ -339,6 +339,10 @@ LAG_TOL = float(_os.environ.get("RC_LAG_TOL", "0.05"))     # rad, real joint_pos
 LAG_LOW_Z = 0.15                                           # m, flange height counted as near contact
 LAG_CHUNK = int(_os.environ.get("RC_LAG_CHUNK", "4"))
 LAG_LOG = bool(_os.environ.get("RC_LAG_LOG"))
+HOVER_CHECK = not _os.environ.get("RC_NO_HOVER_CHECK")   # stop at the pre-descent hover, measure the held part, finish
+HELD_CONF = 0.5                                          # held_offset confidence needed to use its in-hand position
+HELD_MAX_SHIFT = 0.015                                   # m, larger measured shifts are not trusted
+HELD_TILT_DEG = 10.0                                     # bolt axis this much further from vertical than planned: lay down
 
 
 class ClassicalPolicyV4R(ClassicalPolicyV4):
@@ -413,7 +417,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         self.fix0 = None; self.t_act = 0.0; self.rounds = []
         from .classical import HOME_Q
         self.q_cmd = np.array(HOME_Q, float)   # the controller's commanded target: HOME + all deltas sent
-        self.exp = []; self.exp_last = None; self._round_exp = None
+        self.exp = []; self.exp_last = None; self._round_exp = None; self.pending = None
 
     def wants_image(self):
         return getattr(self, "_next_step", 0) >= len(self.survey) and not self.queue and not self.finished
@@ -447,6 +451,47 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         xys = [np.asarray(seats[t["goal"]["seat"]].xy) for t in self.tracks or ()
                if t["done"] and t.get("last_ok") and "washer" in t["kind"] and t["goal"].get("seat") in seats]
         return [h for h in table if all(float(np.linalg.norm(np.asarray(h["xy"]) - c)) > 0.025 for c in xys)]
+
+    def finish_round(self, obs, step):
+        """At the pre-descent hover: measure the held part from the wrist view, then finish the goal in a twin that
+        holds it there. A bolt tilted well off the planned axis is laid down and re-perceived instead."""
+        from .twin_plan import finish_from_hover
+        P = self.pending; self.pending = None; ck = P["ck"]; tr = P["tr"]
+        Tp0 = np.asarray(ck["Tp_pred"], float); Tp = Tp0.copy(); tilted = False; m = None
+        try:
+            from .perception import held_offset
+            m = held_offset(obs, tr["kind"], ck["q_hover"])
+            bolt = tr["kind"].startswith("bolt")
+            if (bolt or tr["kind"].startswith("washer")) and m["conf"] >= HELD_CONF \
+                    and float(np.linalg.norm(m["Tp"][:3, 3] - Tp0[:3, 3])) < HELD_MAX_SHIFT:
+                Tp[:3, 3] = m["Tp"][:3, 3]
+            if bolt and m.get("axis_tilt_deg") is not None:
+                pred = math.degrees(math.acos(min(1.0, abs(float(ck["axis"][2])))))
+                tilted = m["axis_tilt_deg"] - pred > HELD_TILT_DEG
+        except Exception:
+            traceback.print_exc()
+        if m is not None:
+            print(f"[v7] hover check {tr['kind']} step {step}: shift {1000 * np.linalg.norm(Tp[:3, 3] - Tp0[:3, 3]):.1f} mm "
+                  f"conf {m['conf']:.2f} tilt {m.get('axis_tilt_deg')} tilted {tilted} ({m['ms']:.0f} ms)", flush=True)
+        remaining = 1200 - step; budget = max(5.0, min(20.0, self.ACT_BUDGET_S - self.t_act - 3.0))
+        tries = [(Tp, tilted)] + ([(Tp0, False)] if tilted or not np.allclose(Tp, Tp0) else [])
+        for T_, tl in tries:
+            try:
+                rec, info = finish_from_hover(P["sel"], P["tg"], P["fixture"], ck["q_hover"], ck["part"], T_,
+                                              self.survey_q, remaining - 20, budget_s=budget, tilted=tl)
+            except Exception:
+                traceback.print_exc(); rec, info = [], dict(err="finish build")
+            self.rounds.append(("finish", tr["kind"], tl, {k: info.get(k) for k in ("success", "steps", "err", "stop")}))
+            print(f"[v7] finish {tr['kind']} tilted {tl} -> {self.rounds[-1][3]}", flush=True)
+            if rec and not info.get("stop") and (info.get("success") or info.get("err") is None):
+                tr["last_ok"] = bool(info.get("success"))
+                if info.get("replan") and tr.get("replans", 0) < 2:
+                    tr["replans"] = tr.get("replans", 0) + 1; tr["xy"] = np.asarray(info["replan"]["xy"])
+                    tr["h0"] = dict(tr["h0"], xy=list(info["replan"]["xy"]), state="lying")
+                self._round_exp = info.get("exp")
+                return rec
+        self._round_exp = None; tr["last_ok"] = False
+        return self._pull_back(np.asarray(ck["q_hover"], float))
 
     def _find(self, hyps, kind, xy, used):
         c = [h for h in hyps if h["kind"] == kind and h["id"] not in used]
@@ -518,7 +563,8 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 tg = [dict(part="pw", seat=seat), g] if seated_on else [g]
                 env = build_twin(sel, tg, fixture, q)
                 budget = max(5.0, min(25.0, self.ACT_BUDGET_S - self.t_act - 5.0))
-                rec, info = imagine_goal(env, self.survey_q, remaining - 20, budget_s=budget, push_first=push)
+                rec, info = imagine_goal(env, self.survey_q, remaining - 20, budget_s=budget, push_first=push,
+                                         checkpoint=HOVER_CHECK)
             except Exception:
                 traceback.print_exc(); rec, info = [], dict(err="twin build")
             self.rounds.append((tr["kind"], tr["tries"], {k: info.get(k) for k in ("success", "steps", "err", "wall", "stop")}))
@@ -529,6 +575,9 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                     tr["replans"] = tr.get("replans", 0) + 1; tr["xy"] = np.asarray(info["replan"]["xy"])
                     tr["h0"] = dict(tr["h0"], xy=list(info["replan"]["xy"]), state="lying")
                 self._round_exp = info.get("exp")
+                ck = info.get("checkpoint")
+                if ck and not info.get("success") and not info.get("replan") and len(rec) == ck["k"]:
+                    self.pending = dict(tr=tr, sel=sel, tg=tg, fixture=fixture, ck=ck)
                 return rec
             if first:   # twin cannot plan the first goal: whole-episode v4/v2 fallback, open loop
                 self.finished = True
@@ -553,10 +602,11 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                     print(f"[v5] lag guard: step {step} real/twin joint divergence {dev:.3f} rad, pulling back", flush=True)
                     self.rounds.append(("lag_abort", step, round(dev, 3)))
                     self.queue = self._pull_back(qr); self.exp = [None] * len(self.queue)
+                    self.pending = None
             if not self.queue and not self.finished:
                 self._round_exp = None
                 try:
-                    self.queue = list(self.next_round(obs, step))
+                    self.queue = list(self.finish_round(obs, step) if self.pending else self.next_round(obs, step))
                 except Exception:
                     traceback.print_exc(); self.finished = True; self.queue = []
                 e = list(self._round_exp or [])[:len(self.queue)]
