@@ -950,13 +950,18 @@ def to_tray_standing(r: Runner, name):
         st = classify(W, name)
         if st != "standing":
             if st != "lying":   # head up / leaning: lay it down first
-                pick(r, name, bolt_grasps(W, name, "mid")); lay_down_bolt(r, name)
+                try: pick(r, name, bolt_grasps(W, name, "mid"))
+                except NoGrasp as e:   # leaning on / boxed in by another part: knock it over into the open
+                    r.log.append(str(e)); push_over(r, name, dist=0.07 + 0.04 * attempt); wait_rest(r, name); continue
+                lay_down_bolt(r, name)
             stand_up_on_table(r, name)
             if classify(W, name) != "standing": continue
         try:
             pick(r, name, stand_grasps(W, name))
         except GraspSlip as e:
             r.log.append(str(e)); wait_rest(r, name); continue
+        except NoGrasp as e:   # boxed in by other parts: knock it over into the open, stand it up again
+            r.log.append(str(e)); push_over(r, name, dist=0.07 + 0.04 * attempt); wait_rest(r, name); continue
         if r.inhand[2, 0] < math.cos(math.radians(25)):   # held well off the approach axis: put it down, retry
             if DEBUG: print(f"  stand grasp tilted {np.round(r.inhand[:3,0],2)}: laying down")
             lay_down_bolt(r, name); wait_rest(r, name); continue
