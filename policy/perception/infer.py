@@ -186,8 +186,16 @@ def view_parts(det, cam, view):
                 el = math.degrees(math.atan2(ax[2], np.linalg.norm(ax[:2]) + 1e-9))
                 d["yaw"] = math.atan2(ax[1], ax[0])
                 d["state"] = "lying" if abs(el) < 20 else ("leaning" if abs(el) < 64 else ("head_up" if el > 0 else "standing"))
-                if d["state"] in ("head_up", "standing") and Hh is not None:  # vertical: xy from the visible end
-                    d["pos"] = np.r_[Hh[:2], X[2]]
+                if d["state"] in ("head_up", "standing") and (Hh is not None or Tt is not None):  # vertical: xy from the visible end
+                    top = Hh if Hh is not None else Tt
+                    if VERT_XY:  # free vertical bolt: re-cast the upper end and the origin at their known heights
+                        top = Hh if d["state"] == "head_up" else Tt
+                        top = top if top is not None else (Hh if Hh is not None else Tt)
+                        zt = 2 * PART_GEOM[pid]["half"]; kp = h if top is Hh else t
+                        if abs(top[2] - zt) < 0.02:
+                            top = backproject(cam, kp[:2], zt)
+                            if abs(X[2] - zt / 2) < 0.02: top = 0.5 * (top + backproject(cam, [u, w], zt / 2))
+                    d["pos"] = np.r_[top[:2], X[2]]
             else: d["state"] = "lying"
         elif kind == "nut":
             fs = [f for f in P[KP_FACE] if math.hypot(f[0] - u, f[1] - w) < scale * 0.6]
@@ -231,6 +239,7 @@ def view_parts(det, cam, view):
     return out
 
 SEAT_PRIOR = int(os.environ.get("OPTC_SEAT_PRIOR", 1))
+VERT_XY = int(os.environ.get("OPTC_VERT_XY", 1))
 CORNER_RING = int(os.environ.get("OPTC_CORNER_RING", 0))  # experimental; enable once validated
 CC_W = float(os.environ.get("OPTC_CC_W", 0.7))
 ORPHAN_HEAD_Z = float(os.environ.get("OPTC_ORPHAN_HEAD_Z", 0.08))
