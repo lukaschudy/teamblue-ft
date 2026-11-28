@@ -235,8 +235,7 @@ def parse(text):
             fr["toks"] = fr["toks"] + pending_seat; fr["seat"] = True; pending_seat = None
         frs.append(fr)
     # shared seat: "put §0 and §1 in §2": fragment with only parts (and maybe verb) followed by a verbless part+seat fragment
-    i = 0
-    while i < len(frs) - 1:
+    for i in range(len(frs) - 2, -1, -1):   # right to left so "§0 and §1 and §2 in §3" chains the seat back
         a, b = frs[i], frs[i + 1]
         bverb = b["toks"][0] if b["toks"] else ""
         if a["part"] and not a["seat"] and b["seat"] and b["toks"] and b["toks"][0].startswith("§") and \
@@ -244,7 +243,6 @@ def parse(text):
                 not refs[int(b["toks"][0][1:])].get("pron") and a["toks"][0] not in PICKUP:
             seat_w = [w for w in b["toks"] if w.startswith("§") and refs[int(w[1:])]["seat"]]
             a["toks"] = a["toks"] + ["in"] + seat_w[:1]; a["seat"] = True; a["shared"] = True
-        i += 1
     mentions, goals, kinds_seen = [], [], []
     last_seat = None
     def resolve(d, subject=None):
