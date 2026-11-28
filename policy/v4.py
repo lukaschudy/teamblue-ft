@@ -164,6 +164,37 @@ def map_goals(spec, hyps):
     return goals
 
 
+def goal_seats(obs):
+    """Fixture seats occupied in the goal views (goal arm pose = HOME), from the net's seat assignment. Seat positions are
+    fixed fixture geometry, so this stays reliable when a part's size is misread. Empty when unavailable."""
+    try:
+        from .perception import estimate
+        g = obs.get("goal") or {}
+        if "wrist" not in g:
+            return set()
+        E = estimate(g["wrist"], list(HOME_Q_V4), g.get("left"), g.get("right"))
+        return {p["seat"] for p in E["parts"] if p.get("seat") and p["seat"] != "tray"}
+    except Exception:
+        traceback.print_exc()
+        return set()
+
+
+def check_goal_seats(goals, filled):
+    """Retarget a parsed fixture seat that is empty in the goal views to the one unclaimed goal-filled seat of its type."""
+    if not filled:
+        return goals
+    claimed = {g["seat"] for g in goals if g.get("seat")}
+    for g in goals:
+        s = g.get("seat")
+        if not s or s == "tray" or s in filled:
+            continue
+        c = sorted(f for f in filled if f.split("_")[0] == s.split("_")[0] and f not in claimed)
+        if len(c) == 1:
+            print(f"[v5] goal image: {g['part']} {s} -> {c[0]}", flush=True)
+            claimed.discard(s); g["seat"] = c[0]; claimed.add(c[0])
+    return goals
+
+
 def resolve_goals(text, hyps, fixture, legacy):
     """New parser (rcparse) grounded on perceived parts; missing slots fall back to the legacy mapping."""
     try:
@@ -373,6 +404,9 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             spec = parse(obs.get("instruction", ""))
             hyps = reinterpret(spec, hyps); self.spec = spec
             goals = resolve_goals(obs.get("instruction", ""), hyps, fixture, map_goals(spec, hyps))
+            filled = goal_seats(obs) if self.use_net else set()
+            print(f"[v5] goal-image seats {sorted(filled)}", flush=True)
+            goals = check_goal_seats(goals, filled)
             base = {g["on"] for g in goals if g.get("on")}
             goals = sorted(goals, key=lambda g: 0 if g["part"] in base else 1)
             byid = {h["id"]: h for h in hyps}
