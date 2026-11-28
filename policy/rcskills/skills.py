@@ -784,6 +784,9 @@ def to_tray(r: Runner, name):
     acquire(r, name)
     W = r.W; seat = W.seats()["tray"]; tp = W.part(name)
     fy = np.array([-math.sin(seat.yaw), math.cos(seat.yaw), 0.])
+    k, n = W._opts.get("tray_slot", (0, 1)); txy = np.asarray(seat.xy, float)
+    if n > 1 and getattr(seat, "half", None):   # spread parts along the tray (stacked parts don't count as in it)
+        txy = np.asarray(seat.world((0.0, 0.8 * (-seat.half[1] + (k + 0.5) * 2 * seat.half[1] / n))), float)[:2]
     targets = []
     if tp.shape == "bolt":   # along the tray's long side, any elevation (a tilted bolt falls along it)
         for sgn in (1, -1):
@@ -792,11 +795,11 @@ def to_tray(r: Runner, name):
                 for e2 in (1, -1):
                     a2 = ax.copy(); a2[2] *= e2
                     for lz in (0.012, 0.03, 0.05):
-                        targets.append(bolt_pose_axis(tp, seat.xy, a2, seat.floor_z + lz))
+                        targets.append(bolt_pose_axis(tp, txy, a2, seat.floor_z + lz))
     else:
         p, R = r.palm(); Rw = (T(p, R) @ r.inhand)[:3, :3]
         h = 0.5 * (tp.outer_diameter or tp.across_flats) + 0.03
-        targets = [T(np.array([seat.xy[0], seat.xy[1], seat.floor_z + h]), yaw_R(k * math.pi / 4) @ Rw) for k in range(8)]
+        targets = [T(np.array([txy[0], txy[1], seat.floor_z + h]), yaw_R(j * math.pi / 4) @ Rw) for j in range(8)]
     if tp.shape == "bolt":
         low = [t for t in targets if abs(t[2, 0]) < 0.35]
         try: return place_pose(r, name, low, above=0.05, roll=0)

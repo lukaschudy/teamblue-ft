@@ -110,6 +110,7 @@ def imagine(env, max_steps, budget_s=40.0):
                      steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=env.protective_stop)
 
 
+TRAY_SLOT = (0, 1)   # (index, count) of this tray goal among the episode's tray goals; spreads parts like the goal image
 RETURN_Z = float(os.environ.get("RC_RETURN_Z", "0.40"))   # palm height before the joint-space return to the survey pose
 REPLAN_LAY = os.environ.get("RC_REPLAN_LAY", "1") == "1"   # split rounds after a lay-down (real bolt may not lie as planned)
 TWIN_VMAX = float(os.environ.get("RC_TWIN_VMAX", "0.50"))
@@ -131,6 +132,7 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpo
     env.step = step
     W = core.World(env, 0.0, 0.0, 0); r = core.Runner(env, W, max_steps=max_steps); err = None
     W._opts["speed_limit"] = TWIN_VMAX   # real-arm speed runs up to ~35% above the twin's (contact, lag catch-up)
+    W._opts["tray_slot"] = TRAY_SLOT
     W._opts["replan_after_lay"] = REPLAN_LAY; replan = None; cps = []
 
     cur = [None]; stopped = None

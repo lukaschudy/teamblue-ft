@@ -524,6 +524,10 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 tg = [dict(part="pw", seat=seat), g] if seated_on else [g]
                 env = build_twin(sel, tg, fixture, q)
                 budget = max(5.0, min(25.0, self.ACT_BUDGET_S - self.t_act - 5.0))
+                if g.get("seat") == "tray":
+                    from . import twin_plan as _tp
+                    trays = [t for t in self.tracks if t["goal"].get("seat") == "tray"]
+                    _tp.TRAY_SLOT = (sum(1 for t in trays if t is not tr and t.get("last_ok")), len(trays))
                 rec, info = imagine_goal(env, self.survey_q, remaining - 20, budget_s=budget, push_first=push)
             except Exception:
                 traceback.print_exc(); rec, info = [], dict(err="twin build")
