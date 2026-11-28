@@ -430,6 +430,19 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         S.move(np.asarray(self.survey_q, float)); S.hold(6)
         return acts + list(S.actions)
 
+    def _seated_by_us(self, kind, seat):
+        """A track of this kind that our own round put in `seat` (the twin succeeded and the part left the table)."""
+        return any(t["done"] and t.get("last_ok") and t["kind"] == kind and t["goal"].get("seat") == seat
+                   for t in self.tracks or ())
+
+    def _drop_seated_ghosts(self, table, fixture):
+        """The net reads a washer seated over a bore as a standing bolt: drop table parts on such a seat."""
+        from .twin.rc_twin.tasks.fixture import FixturePose, seats_for, FIXTURE_SPEC
+        seats = seats_for(FIXTURE_SPEC, FixturePose(*fixture))
+        xys = [np.asarray(seats[t["goal"]["seat"]].xy) for t in self.tracks or ()
+               if t["done"] and t.get("last_ok") and "washer" in t["kind"] and t["goal"].get("seat") in seats]
+        return [h for h in table if all(float(np.linalg.norm(np.asarray(h["xy"]) - c)) > 0.025 for c in xys)]
+
     def _find(self, hyps, kind, xy, used):
         c = [h for h in hyps if h["kind"] == kind and h["id"] not in used]
         if not c:
@@ -457,7 +470,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                                 tries=0, done=False, h0=dict(byid[g["part"]])) for g in goals if g["part"] in byid]
         else:
             fixture = self.fix0; hyps = reinterpret(self.spec, hyps)
-        table = [h for h in hyps if on_table(h, fixture)]
+        table = self._drop_seated_ghosts([h for h in hyps if on_table(h, fixture)], fixture)
         q = self.q_cmd.copy()   # plan from the commanded target (deltas accumulate on it, not on joint_pos)
         for tr in self.tracks:
             if tr["done"]:
@@ -476,11 +489,17 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 self.rounds.append(("unseen", tr["kind"], h is not None))
             if h is None:
                 tr["done"] = True; self.rounds.append(("done", tr["kind"])); continue
-            if tr["tries"] >= self.MAX_TRIES or remaining < 150 or self.t_act > self.ACT_BUDGET_S:
+            if tr["tries"] - tr.get("replans", 0) >= self.MAX_TRIES or remaining < 150 or self.t_act > self.ACT_BUDGET_S:
                 tr["done"] = True; self.rounds.append(("give_up", tr["kind"])); continue
             g = {k: v for k, v in tr["goal"].items() if k in ("seat", "pose")}; g["part"] = h["id"]
+            seated_on = None
             if tr["on_kind"]:
                 o = byid.get(tr["goal"]["on"]) if first else self._find(table, tr["on_kind"], None, (h["id"],))
+                if o is None and seat and (any(k == tr["on_kind"] and st == seat for k, st, _ in self.seated)
+                                           or self._seated_by_us(tr["on_kind"], seat)):
+                    seated_on = dict(id="pw", kind=tr["on_kind"], state="seated", seat=seat, xy=[0.0, 0.0], yaw=0.0,
+                                     blob={"area": 0})   # washer already seated over the bore: the twin spawns it there
+                    o = seated_on
                 if o is not None:
                     g["on"] = o["id"]
                 elif "seat" not in g:
@@ -489,15 +508,21 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             push = (h["id"],) if unmoved and h.get("state") in ("leaning", "standing") and "bolt" in tr["kind"] else ()
             tr["tries"] += 1; tr["xy"] = np.asarray(h["xy"]); tr["h"] = dict(h)
             try:
-                sel = select(table if not first else hyps, [g])
-                env = build_twin(sel, [g], fixture, q)
+                pool = (table if not first else hyps) + ([seated_on] if seated_on else [])
+                sel = select(pool, [g])
+                tg = [dict(part="pw", seat=seat), g] if seated_on else [g]
+                env = build_twin(sel, tg, fixture, q)
                 budget = max(5.0, min(25.0, self.ACT_BUDGET_S - self.t_act - 5.0))
                 rec, info = imagine_goal(env, self.survey_q, remaining - 20, budget_s=budget, push_first=push)
             except Exception:
                 traceback.print_exc(); rec, info = [], dict(err="twin build")
             self.rounds.append((tr["kind"], tr["tries"], {k: info.get(k) for k in ("success", "steps", "err", "wall", "stop")}))
+            tr["last_ok"] = bool(info.get("success"))
             print(f"[v4r] step {step} goal {g} try {tr['tries']} -> {self.rounds[-1][2]}", flush=True)
             if rec and not info.get("stop") and (info.get("success") or info.get("err") is None):
+                if info.get("replan") and tr.get("replans", 0) < 2:   # regrasp split: look again where it was laid
+                    tr["replans"] = tr.get("replans", 0) + 1; tr["xy"] = np.asarray(info["replan"]["xy"])
+                    tr["h0"] = dict(tr["h0"], xy=list(info["replan"]["xy"]), state="lying")
                 self._round_exp = info.get("exp")
                 return rec
             if first:   # twin cannot plan the first goal: whole-episode v4/v2 fallback, open loop
