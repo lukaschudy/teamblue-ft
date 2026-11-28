@@ -109,13 +109,16 @@ def imagine(env, max_steps, budget_s=40.0):
 def imagine_goal(env, return_q, max_steps, budget_s=20.0):
     """Closed-loop round: run the twin's single goal with rcskills, then lift and return to `return_q`
     (the wrist survey pose) so the real robot can re-look. Returns recorded [(dq, grip)] and the outcome."""
-    rec = []; step0 = env.step; t = time.time()
+    rec = []; exp = []; step0 = env.step; t = time.time(); fid = env.model.body("tool0").id
 
     def step(a):
         if time.time() - t > budget_s:
             raise StopIteration("imagination budget")
         rec.append((np.asarray(a.values, float).copy(), float(a.gripper)))
-        return step0(a)
+        try:
+            return step0(a)
+        finally:   # twin arm state after this action: what the real proprio should read (lag guard)
+            exp.append((env.data.qpos[:6].copy(), float(env.data.xpos[fid][2])))
     env.step = step
     W = core.World(env, 0.0, 0.0, 0); r = core.Runner(env, W, max_steps=max_steps); err = None
     try:
@@ -136,4 +139,4 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0):
     except Exception as e:
         err = err or f"return: {e!r}"
     env.step = step0
-    return rec, dict(success=goal_ok, steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=stop)
+    return rec, dict(success=goal_ok, steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=stop, exp=exp)
