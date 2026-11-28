@@ -230,7 +230,7 @@ def view_parts(det, cam, view):
                     "axis": np.r_[0.0, 0.0, 1.0], "yaw": 0.0, "state": "head_up"}); used.append((Hh, "bolt"))
     return out
 
-CORNER_RING = int(os.environ.get("OPTC_CORNER_RING", 1))
+CORNER_RING = int(os.environ.get("OPTC_CORNER_RING", 0))  # experimental; enable once validated
 CC_W = float(os.environ.get("OPTC_CC_W", 0.7))
 ORPHAN_HEAD_Z = float(os.environ.get("OPTC_ORPHAN_HEAD_Z", 0.08))
 
