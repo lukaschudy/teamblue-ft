@@ -6,14 +6,14 @@ import numpy as np, torch, torch.nn.functional as F
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 from .kpdefs import *
-from .net import Net
+from .net import Net, backbone_of
 
 FIX_KP = fixture_keypoints()
 FIX_CH = np.array([c for c, _ in FIX_KP]); FIX_LOC = np.array([l for _, l in FIX_KP])
 UNIQUE = list(range(16)); CH_Z = {c: l[2] for c, l in FIX_KP}
 
 def load_net(path, device):
-    sd = torch.load(path, map_location="cpu"); net = Net(in_ch=sd["stem.0.weight"].shape[1], cc="cc.2.weight" in sd); net.load_state_dict(sd); net.eval().to(device)
+    sd = torch.load(path, map_location="cpu"); net = Net(in_ch=sd["stem.0.weight"].shape[1], cc="cc.2.weight" in sd, backbone=backbone_of(sd)); net.load_state_dict(sd); net.eval().to(device)
     if device != "cpu": net = net.half()
     return net
 
