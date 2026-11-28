@@ -261,13 +261,15 @@ def on_table(h, fixture):
 
 
 NET_STATE = {"flat": "lying", "head_up": "standing"}
+HOME_Q_V4 = [-2.932028, -1.278959, -2.076159, -1.365526, 1.570474, 0.615173307]
 
 
-def net_hyps(obs):
+def net_hyps(obs, side=True):
     """Option C net (policy.perception) -> v4 hypotheses; None when the weights/torch are unavailable."""
     from .perception import estimate
     im = obs["images"]
-    E = estimate(im["wrist"], obs["proprio"]["joint_pos"], im.get("left"), im.get("right"))
+    E = estimate(im["wrist"], obs["proprio"]["joint_pos"], im.get("left") if side else None,
+                 im.get("right") if side else None)
     if E["fixture"] is None:
         return None
     hyps = []
@@ -297,6 +299,20 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             self.use_net = os.path.isfile(os.path.join(wd, "perception", "net.pt")) and not os.environ.get("RC_NO_NET")
         except Exception as e:
             print(f"[v4r] net perception unavailable: {e}", flush=True)
+        self.net_gpu = False
+        if self.use_net:   # load the net and warm it up here, so CUDA init is not charged to /act
+            try:
+                import torch
+                from .perception import estimate
+                self.net_gpu = torch.cuda.is_available()
+                dev = torch.cuda.get_device_name(0) if self.net_gpu else "CPU (no CUDA)"
+                t0 = time.time()
+                for _ in range(2):
+                    estimate(np.zeros((360, 640, 3), np.uint8), list(HOME_Q_V4),
+                             np.zeros((360, 640, 3), np.uint8), np.zeros((360, 640, 3), np.uint8))
+                print(f"[v4r] perception net on {dev}, warm-up {time.time() - t0:.1f} s", flush=True)
+            except Exception:
+                traceback.print_exc(); self.use_net = False
         if self.use_net:   # tool turned 180 deg at the survey point: the offset wrist camera sees far more
             from .classical import Script, down_frame, SURVEY_TCP, HOME_Q
             q, ok = self.planner.ik(HOME_Q, SURVEY_TCP, down_frame(np.array([0, 1.0, 0])))
@@ -308,7 +324,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
     def perceive(self, obs):
         if getattr(self, "use_net", False):
             try:
-                out = net_hyps(obs)
+                out = net_hyps(obs, side=self.net_gpu or self.t_act < 25.0)   # CPU fallback: wrist only late on
                 if out is not None:
                     fixture, hyps, ms = out
                     print(f"[v4r] net {ms:.0f} ms fixture {np.round(fixture, 4)} parts "
