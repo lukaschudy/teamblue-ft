@@ -101,33 +101,49 @@ def part_radius(tp):
     if tp.shape == "nut": return 0.58 * tp.across_flats
     return 0.5 * tp.outer_diameter
 
+def part_support(W, name, d):
+    """Support function of the part's collider cylinders: max over the part of x . d (world)."""
+    tp = W.part(name); p, R = W.part_pose(name); d = np.asarray(d, float); best = -1e9
+    for c in tp.colliders:
+        cc = p + R @ np.array(c.pos); u = R[:, "xyz".index(c.along)]; ud = float(u @ d)
+        best = max(best, float(cc @ d) + c.half * abs(ud) + c.radius * math.sqrt(max(0.0, 1.0 - ud * ud)))
+    return best
+
 def push_over(r: Runner, name, dist=0.07):
     """Fallback when no grasp is feasible (part jammed against the fixture, at the edge of the safety box,
-    or leaning in a pose every grasp rules out): sweep it along the table with the closed fingers, away from
-    the fixture and toward the middle of the work area, so it ends in a state a pick skill handles."""
-    W = r.W; p, _ = W.part_pose(name); f = W.fixture(); rad = part_radius(W.part(name))
+    or leaning in a pose every grasp rules out): sweep it along its support (table, tray base or fixture top)
+    with the closed fingers, away from the fixture and toward the middle of the work area, so it ends in a
+    state a pick skill handles."""
+    W = r.W; p, _ = W.part_pose(name); f = W.fixture()
     centre = r.palm(np.array(HUB_Q))[0][:2]; fxy = np.array([f.x, f.y])
+    sup = max(0.0, -part_support(W, name, -UP))     # height of what the part rests on
+    # resting on the fixture base plate / top: pads clear it (its surface is not flat), thin washers less so
+    clr = 0.0015 if W.part(name).shape == "washer" else 0.004
+    lift = UP * (sup + clr if sup > 0.002 else 0.0)
     dirs = []
     for k in range(16):
         d = yaw_R(k * math.pi / 8)[:, 0]; e = p[:2] + d[:2] * dist
-        score = -np.hypot(*(e - centre)) + 0.5 * min(np.hypot(*(e - fxy)), 0.22)
+        away = float(d[:2] @ unit(np.array([*(p[:2] - fxy), 0.]))[:2])
+        score = -np.hypot(*(e - centre)) + min(np.hypot(*(e - fxy)), 0.25) + 0.1 * away - edge_pen(e)
         dirs.append((score, d))
     dirs.sort(key=lambda x: -x[0])
     for _, d in dirs:
-        R = down_frame(np.cross(d, UP))
-        g0 = np.array([*(p[:2] - d[:2] * (rad + 0.025)), 0.0]); g1 = g0 + d * (dist + 0.025)
-        a0, a1 = Grasp(g0, R, 0.0, margin=0.0), Grasp(g1, R, 0.0, margin=0.0)
-        try:
-            q0 = r.solve(a0.palm, R); qa = r.solve(a0.palm + UP * 0.08, R, ref=q0)
-            r.solve(a1.palm, R, allow=(name,), check=False, ref=q0)
-        except RuntimeError as e:
-            r.log.append(f"push {name}: {e}"); continue
-        r.log.append(f"push-over {name} dir {np.round(d[:2], 2)}")
-        if DEBUG: print(f"  push-over {name} step {r.steps} from {np.round(p, 3)} dir {np.round(d[:2], 2)}")
-        r.grip = 0.0; reach(r, qa); r.line(a0.palm, R)
-        r.line(a1.palm, R, allow=(name,), vmax=0.03)
-        pl, Rl = r.palm(); r.line(pl + UP * 0.08, Rl, allow=(name,)); r.hold(6)
-        return True
+        back = part_support(W, name, -d) + float(p @ d)   # part extent behind its origin along -d
+        for R in (down_frame(np.cross(d, UP)), down_frame(d)):
+            g0 = np.array([*(p[:2] - d[:2] * (back + 0.025)), 0.0]); g1 = g0 + d * (dist + 0.025)
+            a0, a1 = Grasp(g0, R, 0.0, margin=0.0), Grasp(g1, R, 0.0, margin=0.0)
+            p0, p1 = a0.palm + lift, a1.palm + lift
+            try:
+                q0 = r.solve(p0, R); qa = r.solve(p0 + UP * 0.08, R, ref=q0)
+                r.solve(p1, R, allow=(name,), check=False, ref=q0)
+            except RuntimeError as e:
+                r.log.append(f"push {name}: {e}"); continue
+            r.log.append(f"push-over {name} dir {np.round(d[:2], 2)}")
+            if DEBUG: print(f"  push-over {name} step {r.steps} from {np.round(p, 3)} dir {np.round(d[:2], 2)} support {sup:.3f}")
+            r.grip = 0.0; reach(r, qa); r.line(p0, R)
+            r.line(p1, R, allow=(name,), vmax=0.03)
+            pl, Rl = r.palm(); r.line(pl + UP * 0.08, Rl, allow=(name,)); r.hold(6)
+            return True
     raise NoGrasp(f"push {name}: no feasible push")
 class PartDropped(RuntimeError): pass
 
@@ -188,7 +204,8 @@ def pick(r: Runner, name, grasps, lift=0.10, approach=0.07):
     r.grip = gr.pre
     pi, Ri = r.W.part_pose(name)
     reach(r, qp)
-    r.line(gr.palm, gr.R, allow=(name,))
+    thin = r.W.part(name).shape == "washer"   # pads landing on a thin ring jolt the flange (speed stop)
+    r.line(gr.palm, gr.R, allow=(name,), vmax=r.W._opts.get("washer_vdesc", 0.025) if thin else VMAX)
     r.settle()
     p0, R0 = r.W.part_pose(name)
     if np.linalg.norm(p0 - pi) > 0.01 or np.trace(Ri.T @ R0) < 1 + 2 * math.cos(math.radians(10)):
@@ -555,7 +572,7 @@ def edge_pen(xy):
     """Penalty for table spots near the protective-stop box edges (right plane, far reach), where the
     tilted / top grasps of a later regrasp put a wrist joint outside the box."""
     rr = float(np.hypot(*xy[:2]))
-    return 3.0 * (max(0.0, -0.42 - xy[1]) + max(0.0, xy[1] - 0.32) + max(0.0, rr - 0.82) + max(0.0, 0.36 - rr))
+    return 8.0 * (max(0.0, -0.42 - xy[1]) + max(0.0, xy[1] - 0.32) + max(0.0, rr - 0.82) + max(0.0, 0.36 - rr))
 
 def lay_spots(r: Runner, name, gx, away, d0):
     """Candidate lay-down spots: away from the fixture, ranked by clearance from the other parts."""
@@ -572,9 +589,27 @@ def lay_spots(r: Runner, name, gx, away, d0):
     cands.sort(key=lambda c: c[0])
     return [c[1] for c in cands]
 
-def lay_down_bolt(r: Runner, name):
+def regrasp_yaws(r: Runner, name, spot, want):
+    """Head directions (yaw index k of 8) at `spot` from which a `want` grasp of the lying bolt is feasible
+    (near the safety box edges only some of them leave the tilted regrasp inside it)."""
+    W = r.W; tp = W.part(name); ok = []
+    for k in range(8):
+        Tb = bolt_pose_axis(tp, spot, yaw_R(k * math.pi / 4)[:, 0], 0.0)
+        W.part_pose = lambda n, _T=Tb, _f=type(W).part_pose.__get__(W): (_T[:3, 3].copy(), _T[:3, :3].copy()) if n == name else _f(n)
+        try:
+            for gr in bolt_grasps(W, name, want):
+                try:
+                    q = r.solve(gr.palm, gr.R, allow=(name,))
+                    r.solve(gr.palm - gr.R[:, 2] * 0.07, gr.R, allow=(name,), ref=q)
+                    ok.append(k); break
+                except RuntimeError: continue
+        finally: del W.part_pose
+    return ok
+
+def lay_down_bolt(r: Runner, name, want=None):
     """Put a held bolt down lying (head slightly low) on free table near where it was picked, clear of the
-    fixture and the other parts so the re-grasp has room."""
+    fixture and the other parts so the re-grasp has room. want: the in-hand orientation the next grasp needs;
+    head directions from which it is infeasible are skipped."""
     tp = r.W.part(name); f = r.W.fixture(); gx = r.grasp.g
     away = unit(np.array([gx[0] - f.x, gx[1] - f.y, 0.]))
     dist = float(np.hypot(gx[0] - f.x, gx[1] - f.y))
@@ -584,8 +619,12 @@ def lay_down_bolt(r: Runner, name):
     # some branches, so fall back to releasing it a little higher (it drops a few cm and lies down)
     for lz in r.W._opts.get("lay_lz", (0.006, 0.03, 0.05)):
         for spot in lay_spots(r, name, gx, away, d0)[:6]:
+            ks = range(8)
+            if want and r.W._opts.get("lay_check", True):
+                ks = regrasp_yaws(r, name, spot, want)
+                if not ks: continue
             targets = []
-            for k in range(8):
+            for k in ks:
                 hd = yaw_R(k * math.pi / 4)[:, 0]
                 for e in (0, 15, 30, 45):
                     if e and np.dot(hd[:2], away[:2]) > 0.3: continue   # the tip falls away from the fixture
@@ -594,7 +633,9 @@ def lay_down_bolt(r: Runner, name):
             try: place_pose(r, name, targets, above=0.04, roll=0); done = True; break
             except RuntimeError as e: err = e
         if done: break
-    else: raise err
+    else:
+        if want: return lay_down_bolt(r, name)
+        raise err
     r.hold(12)
 
 # ---------------------------------------------------------------- targets
@@ -627,7 +668,8 @@ def acquire(r: Runner, name, want="any", tries=3):
         except NoGrasp as e:
             r.log.append(str(e)); pushes += 1
             if pushes > r.W._opts.get("max_push", 2): raise
-            push_over(r, name)
+            p = r.W.part_pose(name)[0]
+            push_over(r, name, dist=0.07 + 0.04 * (pushes - 1) + (0.04 if edge_pen(p[:2]) > 0 else 0.0))
 
 def _acquire(r: Runner, name, want="any"):
     """Pick `name` from whatever start state. want: any | head_up | head_down (bolt in-hand orientation
@@ -655,7 +697,7 @@ def _acquire(r: Runner, name, want="any"):
     except RuntimeError as e:   # e.g. head against the fixture: pick it anywhere, lay it down in the open, retry
         if "no feasible grasp" not in str(e): raise
         if DEBUG: print("  no", want, "grasp: relocate first")
-        pick(r, name, bolt_grasps(W, name, "mid")); lay_down_bolt(r, name)
+        pick(r, name, bolt_grasps(W, name, "mid")); lay_down_bolt(r, name, want)
         return pick(r, name, bolt_grasps(W, name, want))
 
 def to_tray(r: Runner, name):
