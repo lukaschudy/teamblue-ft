@@ -106,7 +106,7 @@ def reinterpret(spec, hyps):
     have = {h["kind"].split("_")[0] for h in hyps}
     if "bolt" in kinds and "bolt" not in have and "nut" not in kinds:
         for h in hyps:
-            if h["state"] == "on_edge":
+            if h["state"] == "on_edge" and "width" in h["blob"]:   # blob-perception hyps only; the net reports state itself
                 b = h["blob"]
                 h.update(kind=BOLTS[_nearest(b["width"], STAND_W)], state="standing")
                 break
