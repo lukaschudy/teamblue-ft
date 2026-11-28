@@ -297,7 +297,14 @@ def fuse(dets_by_view, seats):
         if st is not None and st["kind"] == "hole_vertical" and KIND[pid] == "bolt":  # a bolt in a bore stands head-up
             p["state"] = "head_up"; p["axis"] = [0.0, 0.0, 1.0]
         out.append(p)
-    return out
+    return drop_washer_echo(out)
+
+def drop_washer_echo(out, r=0.10, zmin=0.05):
+    """A seated washer is often echoed as a second, free washer of the same size a few cm away on the fixture
+    top (wrong-height triangulation in one view); keep the seated one."""
+    seated = [q for q in out if q["seat"] and KIND[q["part_id"]] == "washer"]
+    return [p for p in out if not (KIND[p["part_id"]] == "washer" and not p["seat"] and p["pos"][2] > zmin and any(
+        q["part_id"] == p["part_id"] and np.linalg.norm(np.subtract(q["pos"][:2], p["pos"][:2])) < r for q in seated))]
 
 # ------------------------------------------------------------------ sample-level
 def estimate(net, imgs, cams, device, side=("left", "right"), init=None, use_views=("wrist", "left", "right")):
