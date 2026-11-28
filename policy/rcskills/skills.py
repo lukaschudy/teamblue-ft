@@ -94,6 +94,18 @@ def washer_grasps(W, name):
 # ---------------------------------------------------------------- pick
 class GraspSlip(RuntimeError): pass
 
+def reach(r: Runner, qg, allow=(), high_z=0.30):
+    """Empty-hand joint move to qg; via lifted poses when the direct path hits the fixture or parts."""
+    r.P.sync()
+    if r.P.path_free(r.q, qg, allow): r.move(qg); return
+    pg, Rg = r.palm(qg); p0, R0 = r.palm()
+    try:
+        q1 = r.solve(np.array([p0[0], p0[1], max(high_z, p0[2])]), R0, allow)
+        q2 = r.solve(np.array([pg[0], pg[1], max(high_z, pg[2])]), Rg, allow, ref=qg)
+    except RuntimeError:
+        r.move(qg); return
+    r.line(r.palm(q1)[0], R0, allow=allow); r.move(q2); r.line(pg, Rg, allow=allow)
+
 def pick(r: Runner, name, grasps, lift=0.10, approach=0.07):
     """Try grasps (ordered) for IK/collision feasibility, take the cheapest feasible one, execute.
     Returns the Grasp and the modelled in-hand part pose (palm frame)."""
@@ -112,7 +124,7 @@ def pick(r: Runner, name, grasps, lift=0.10, approach=0.07):
     _, gr, qp, qf = best
     r.grip = gr.pre
     pi, Ri = r.W.part_pose(name)
-    r.move(qp)
+    reach(r, qp)
     r.line(gr.palm, gr.R, allow=(name,))
     r.settle()
     p0, R0 = r.W.part_pose(name)
@@ -402,20 +414,40 @@ def bolt_pose_axis(tp, centre_xy, axis, low_z):
     c = np.array([centre_xy[0], centre_xy[1], zc]) - axis * mid
     return T(c, R)
 
+def lay_spots(r: Runner, name, gx, away, d0):
+    """Candidate lay-down spots: away from the fixture, ranked by clearance from the other parts."""
+    W = r.W; f = W.fixture(); fxy = np.array([f.x, f.y])
+    others = [W.part_pose(n)[0][:2] for n in r.env._parts if n != name]
+    rmin = float(np.hypot(*(gx[:2] + away[:2] * d0 - fxy))) - 0.01
+    cands = []
+    for d in (d0, d0 + 0.04, d0 + 0.08):
+        for a in (0, 30, -30, 60, -60, 90, -90):
+            sp = gx[:2] + (yaw_R(math.radians(a)) @ away)[:2] * d
+            if np.hypot(*(sp - fxy)) < rmin: continue
+            clr = min((float(np.hypot(*(sp - o))) for o in others), default=1.0)
+            cands.append((-min(clr, 0.11) + 0.2 * (d - d0) + 0.0005 * abs(a), sp))
+    cands.sort(key=lambda c: c[0])
+    return [c[1] for c in cands]
+
 def lay_down_bolt(r: Runner, name):
-    """Put a held bolt down lying (head slightly low) on free table next to where it was picked."""
+    """Put a held bolt down lying (head slightly low) on free table near where it was picked, clear of the
+    fixture and the other parts so the re-grasp has room."""
     tp = r.W.part(name); f = r.W.fixture(); gx = r.grasp.g
     away = unit(np.array([gx[0] - f.x, gx[1] - f.y, 0.]))
     dist = float(np.hypot(gx[0] - f.x, gx[1] - f.y))
-    spot = gx[:2] + away[:2] * max(0.06, r.W._opts.get("lay_r", 0.28) - dist)   # keep re-grasp clear of the block
-    targets = []
-    for k in range(8):
-        hd = yaw_R(k * math.pi / 4)[:, 0]
-        for e in (0, 15, 30, 45):
-            if e and np.dot(hd[:2], away[:2]) > 0.3: continue   # the tip falls away from the fixture
-            ax = math.cos(math.radians(e)) * hd - math.sin(math.radians(e)) * UP
-            targets.append(bolt_pose_axis(tp, spot, ax, 0.006))
-    place_pose(r, name, targets, above=0.04, roll=0)
+    d0 = max(0.06, r.W._opts.get("lay_r", 0.28) - dist)
+    err = None
+    for spot in lay_spots(r, name, gx, away, d0)[:6]:
+        targets = []
+        for k in range(8):
+            hd = yaw_R(k * math.pi / 4)[:, 0]
+            for e in (0, 15, 30, 45):
+                if e and np.dot(hd[:2], away[:2]) > 0.3: continue   # the tip falls away from the fixture
+                ax = math.cos(math.radians(e)) * hd - math.sin(math.radians(e)) * UP
+                targets.append(bolt_pose_axis(tp, spot, ax, 0.006))
+        try: place_pose(r, name, targets, above=0.04, roll=0); break
+        except RuntimeError as e: err = e
+    else: raise err
     r.hold(12)
 
 # ---------------------------------------------------------------- targets
