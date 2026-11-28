@@ -1,6 +1,6 @@
 """Perceived digital twin: build a vendored-engine scene from perception, run rcskills in it, record actions."""
 from __future__ import annotations
-import math, time
+import math, os, time
 import numpy as np, mujoco
 from .rcskills import core, skills
 from .twin.rc_twin.tasks.tabletop import TabletopEnv, TableTask, NOMINAL_POSE, KIT, START_POSES
@@ -69,9 +69,13 @@ def build_twin(hyps, goals, fixture, q, grip=1.0, settle_s=0.6):
     fx = (fixture[0] - NOMINAL_POSE.x, fixture[1] - NOMINAL_POSE.y, math.degrees(fixture[2] - NOMINAL_POSE.yaw))
     core.reset(env, 0, fixture=fx)
     m, d = env.model, env.data
+    seats = core.World(env).seats()
     for h in hyps:
         b = env.part_body[h["id"]]; j = m.body_jntadr[b]; a = m.jnt_qposadr[j]; va = m.jnt_dofadr[j]
-        p, R = part_pose(h, fixture)
+        if h.get("state") == "seated":   # already in its seat (a washer over a bore): spawn it there, no goal moves it
+            s = seats[h["seat"]]; p, R = np.r_[s.xy, s.top_z + KIT[h["kind"]].thickness / 2 + 0.0005], np.eye(3)
+        else:
+            p, R = part_pose(h, fixture)
         d.qpos[a:a + 3] = p; d.qpos[a + 3:a + 7] = _quat(R); d.qvel[va:va + 6] = 0
     n = len(q)
     d.qpos[:n] = q; d.qvel[:n] = 0; d.ctrl[:n] = q
@@ -106,22 +110,45 @@ def imagine(env, max_steps, budget_s=40.0):
                      steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=env.protective_stop)
 
 
-def imagine_goal(env, return_q, max_steps, budget_s=20.0):
+RETURN_Z = float(os.environ.get("RC_RETURN_Z", "0.40"))   # palm height before the joint-space return to the survey pose
+REPLAN_LAY = os.environ.get("RC_REPLAN_LAY", "1") == "1"   # split rounds after a lay-down (real bolt may not lie as planned)
+TWIN_VMAX = float(os.environ.get("RC_TWIN_VMAX", "0.50"))
+
+
+def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=()):
     """Closed-loop round: run the twin's single goal with rcskills, then lift and return to `return_q`
     (the wrist survey pose) so the real robot can re-look. Returns recorded [(dq, grip)] and the outcome."""
-    rec = []; step0 = env.step; t = time.time()
+    rec = []; exp = []; step0 = env.step; t = time.time(); fid = env.model.body("tool0").id
 
     def step(a):
         if time.time() - t > budget_s:
             raise StopIteration("imagination budget")
         rec.append((np.asarray(a.values, float).copy(), float(a.gripper)))
-        return step0(a)
+        try:
+            return step0(a)
+        finally:   # twin arm state after this action: what the real proprio should read (lag guard)
+            exp.append((env.data.qpos[:6].copy(), float(env.data.xpos[fid][2])))
     env.step = step
     W = core.World(env, 0.0, 0.0, 0); r = core.Runner(env, W, max_steps=max_steps); err = None
+    W._opts["speed_limit"] = TWIN_VMAX   # real-arm speed runs up to ~35% above the twin's (contact, lag catch-up)
+    W._opts["replan_after_lay"] = REPLAN_LAY; replan = None; cps = []
+
+    def on_checkpoint(name):   # rec[:k] brings the real arm to the hover; rec[k:] descends and places
+        pp, Rp = env.part_pose(name); pc, Rc = r.palm()
+        cps.append(dict(part=name, k=len(rec), xyz=[float(v) for v in pp], axis=[float(v) for v in Rp[:, 0]],
+                        normal=[float(v) for v in Rp[:, 2]], palm=[float(v) for v in pc]))
+    r.on_checkpoint = on_checkpoint
     try:
+        for name in push_first:   # retry after an unexplained real miss: knock it over into a different state first
+            try:
+                skills.push_over(r, name)
+            except Exception as e:
+                r.log.append(f"push_first {name}: {e!r}")
         for g in skills.order_goals(env.task.goals):
             skills.run_goal(r, g)
         r.hold(6, grip=1.0)
+    except skills.Replan as e:   # bolt laid down for a regrasp: execute up to here, re-perceive, plan the rest
+        replan = dict(name=e.name, xy=[float(v) for v in env.part_pose(e.name)[0][:2]])
     except Exception as e:
         err = repr(e)
     goal_ok = bool(r.res and r.res.success); stop = env.protective_stop
@@ -129,11 +156,12 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0):
         r.res = None   # the twin episode ends on success; keep stepping so the return move is recorded
     try:
         try:
-            p, R = r.palm(); r.goto(p + skills.UP * 0.12, R)
+            p, R = r.palm(); r.goto(np.r_[p[:2], max(p[2] + 0.12, RETURN_Z)], R)   # clear the fixture before the joint move
         except Exception:
             pass
         r.move(np.asarray(return_q, float)); r.hold(8, grip=1.0)
     except Exception as e:
         err = err or f"return: {e!r}"
     env.step = step0
-    return rec, dict(success=goal_ok, steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=stop)
+    return rec, dict(success=goal_ok, steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=stop, exp=exp,
+                     replan=replan, checkpoint=cps[-1] if cps else None, checkpoints=cps)

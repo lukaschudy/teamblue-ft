@@ -334,6 +334,13 @@ def net_hyps(obs, side=True):
     return E["fixture"], hyps, E["ms"], seated
 
 
+import os as _os
+LAG_TOL = float(_os.environ.get("RC_LAG_TOL", "0.05"))     # rad, real joint_pos vs the twin's after the last chunk
+LAG_LOW_Z = 0.15                                           # m, flange height counted as near contact
+LAG_CHUNK = int(_os.environ.get("RC_LAG_CHUNK", "4"))
+LAG_LOG = bool(_os.environ.get("RC_LAG_LOG"))
+
+
 class ClassicalPolicyV4R(ClassicalPolicyV4):
     """submission_v4 with replay-and-retry: run one goal in the twin, execute it on the robot, return to the
     wrist survey pose, re-perceive; a goal whose part is still on the table is re-planned from the new view."""
@@ -406,9 +413,40 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         self.fix0 = None; self.t_act = 0.0; self.rounds = []
         from .classical import HOME_Q
         self.q_cmd = np.array(HOME_Q, float)   # the controller's commanded target: HOME + all deltas sent
+        self.exp = []; self.exp_last = None; self._round_exp = None
 
     def wants_image(self):
         return getattr(self, "_next_step", 0) >= len(self.survey) and not self.queue and not self.finished
+
+    def _pull_back(self, qr):
+        """Re-target the controller to where the arm is, open, lift 10 cm, return to the survey pose."""
+        from .classical import Script
+        acts = []; qv = self.q_cmd.copy()
+        while np.abs(qr - qv).max() > 1e-4:
+            dq = np.clip(qr - qv, -0.05, 0.05); acts.append((dq, 1.0)); qv = qv + dq
+        S = Script(self.planner); S.q = qr.copy(); S.grip = 1.0; S.hold(6, 1.0)
+        try:
+            p, R = self.planner.fk(qr)
+            q_up, ok = self.planner.ik(qr, p + np.array([0, 0, 0.10]), R)
+            if ok and self.planner.safe(q_up):
+                S.move(q_up)
+        except Exception:
+            traceback.print_exc()
+        S.move(np.asarray(self.survey_q, float)); S.hold(6)
+        return acts + list(S.actions)
+
+    def _seated_by_us(self, kind, seat):
+        """A track of this kind that our own round put in `seat` (the twin succeeded and the part left the table)."""
+        return any(t["done"] and t.get("last_ok") and t["kind"] == kind and t["goal"].get("seat") == seat
+                   for t in self.tracks or ())
+
+    def _drop_seated_ghosts(self, table, fixture):
+        """The net reads a washer seated over a bore as a standing bolt: drop table parts on such a seat."""
+        from .twin.rc_twin.tasks.fixture import FixturePose, seats_for, FIXTURE_SPEC
+        seats = seats_for(FIXTURE_SPEC, FixturePose(*fixture))
+        xys = [np.asarray(seats[t["goal"]["seat"]].xy) for t in self.tracks or ()
+               if t["done"] and t.get("last_ok") and "washer" in t["kind"] and t["goal"].get("seat") in seats]
+        return [h for h in table if all(float(np.linalg.norm(np.asarray(h["xy"]) - c)) > 0.025 for c in xys)]
 
     def _find(self, hyps, kind, xy, used):
         c = [h for h in hyps if h["kind"] == kind and h["id"] not in used]
@@ -437,7 +475,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                                 tries=0, done=False, h0=dict(byid[g["part"]])) for g in goals if g["part"] in byid]
         else:
             fixture = self.fix0; hyps = reinterpret(self.spec, hyps)
-        table = [h for h in hyps if on_table(h, fixture)]
+        table = self._drop_seated_ghosts([h for h in hyps if on_table(h, fixture)], fixture)
         q = self.q_cmd.copy()   # plan from the commanded target (deltas accumulate on it, not on joint_pos)
         for tr in self.tracks:
             if tr["done"]:
@@ -456,26 +494,41 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 self.rounds.append(("unseen", tr["kind"], h is not None))
             if h is None:
                 tr["done"] = True; self.rounds.append(("done", tr["kind"])); continue
-            if tr["tries"] >= self.MAX_TRIES or remaining < 150 or self.t_act > self.ACT_BUDGET_S:
+            if tr["tries"] - tr.get("replans", 0) >= self.MAX_TRIES or remaining < 150 or self.t_act > self.ACT_BUDGET_S:
                 tr["done"] = True; self.rounds.append(("give_up", tr["kind"])); continue
             g = {k: v for k, v in tr["goal"].items() if k in ("seat", "pose")}; g["part"] = h["id"]
+            seated_on = None
             if tr["on_kind"]:
                 o = byid.get(tr["goal"]["on"]) if first else self._find(table, tr["on_kind"], None, (h["id"],))
+                if o is None and seat and (any(k == tr["on_kind"] and st == seat for k, st, _ in self.seated)
+                                           or self._seated_by_us(tr["on_kind"], seat)):
+                    seated_on = dict(id="pw", kind=tr["on_kind"], state="seated", seat=seat, xy=[0.0, 0.0], yaw=0.0,
+                                     blob={"area": 0})   # washer already seated over the bore: the twin spawns it there
+                    o = seated_on
                 if o is not None:
                     g["on"] = o["id"]
                 elif "seat" not in g:
                     continue
+            unmoved = tr["tries"] >= 1 and float(np.linalg.norm(np.asarray(h["xy"]) - np.asarray(tr["xy"]))) < 0.01
+            push = (h["id"],) if unmoved and h.get("state") in ("leaning", "standing") and "bolt" in tr["kind"] else ()
             tr["tries"] += 1; tr["xy"] = np.asarray(h["xy"]); tr["h"] = dict(h)
             try:
-                sel = select(table if not first else hyps, [g])
-                env = build_twin(sel, [g], fixture, q)
+                pool = (table if not first else hyps) + ([seated_on] if seated_on else [])
+                sel = select(pool, [g])
+                tg = [dict(part="pw", seat=seat), g] if seated_on else [g]
+                env = build_twin(sel, tg, fixture, q)
                 budget = max(5.0, min(25.0, self.ACT_BUDGET_S - self.t_act - 5.0))
-                rec, info = imagine_goal(env, self.survey_q, remaining - 20, budget_s=budget)
+                rec, info = imagine_goal(env, self.survey_q, remaining - 20, budget_s=budget, push_first=push)
             except Exception:
                 traceback.print_exc(); rec, info = [], dict(err="twin build")
             self.rounds.append((tr["kind"], tr["tries"], {k: info.get(k) for k in ("success", "steps", "err", "wall", "stop")}))
+            tr["last_ok"] = bool(info.get("success"))
             print(f"[v4r] step {step} goal {g} try {tr['tries']} -> {self.rounds[-1][2]}", flush=True)
             if rec and not info.get("stop") and (info.get("success") or info.get("err") is None):
+                if info.get("replan") and tr.get("replans", 0) < 2:   # regrasp split: look again where it was laid
+                    tr["replans"] = tr.get("replans", 0) + 1; tr["xy"] = np.asarray(info["replan"]["xy"])
+                    tr["h0"] = dict(tr["h0"], xy=list(info["replan"]["xy"]), state="lying")
+                self._round_exp = info.get("exp")
                 return rec
             if first:   # twin cannot plan the first goal: whole-episode v4/v2 fallback, open loop
                 self.finished = True
@@ -491,12 +544,30 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         if step < n:
             acts = self.survey[step:min(step + 16, n)]
         else:
+            qr = np.asarray(obs.get("proprio", {}).get("joint_pos", self.q_cmd), float)
+            if self.queue and self.exp_last is not None:
+                dev = float(np.abs(qr - self.exp_last).max())
+                if LAG_LOG:
+                    print(f"[lag] step {step} dev {dev:.4f}", flush=True)
+                if dev > LAG_TOL:   # real arm diverged from the twin (unplanned contact, slip): abort and pull back
+                    print(f"[v5] lag guard: step {step} real/twin joint divergence {dev:.3f} rad, pulling back", flush=True)
+                    self.rounds.append(("lag_abort", step, round(dev, 3)))
+                    self.queue = self._pull_back(qr); self.exp = [None] * len(self.queue)
             if not self.queue and not self.finished:
+                self._round_exp = None
                 try:
                     self.queue = list(self.next_round(obs, step))
                 except Exception:
                     traceback.print_exc(); self.finished = True; self.queue = []
-            acts = self.queue[:16]; self.queue = self.queue[16:]
+                e = list(self._round_exp or [])[:len(self.queue)]
+                self.exp = e + [None] * (len(self.queue) - len(e))
+            k = 16
+            ahead = [x for x in self.exp[:16] if x is not None]
+            if any(z < LAG_LOW_Z for _, z in ahead) or len({g for _, g in self.queue[:16]}) > 1:
+                k = LAG_CHUNK   # near contact: shorter chunks, so the guard checks more often
+            acts = self.queue[:k]; self.queue = self.queue[k:]
+            sent = self.exp[:len(acts)]; self.exp = self.exp[len(acts):]
+            self.exp_last = sent[-1][0] if sent and sent[-1] is not None else None
         self._next_step = step + max(1, len(acts))
         for dq, _ in acts:
             self.q_cmd += np.clip(np.asarray(dq, float), -0.05, 0.05)
