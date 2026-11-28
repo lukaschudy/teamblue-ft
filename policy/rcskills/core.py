@@ -228,7 +228,9 @@ class Runner:
             tgt = t1
         return peak
     @property
-    def done(self): return (self.res is not None and self.res.done) or self.steps >= self.max_steps
+    def done(self):
+        if getattr(self, "ignore_done", False): return self.steps >= self.max_steps   # twin: record past success
+        return (self.res is not None and self.res.done) or self.steps >= self.max_steps
     def step(self, dq):
         if self.done: raise StopIteration("episode over")
         dq = np.asarray(dq, float)

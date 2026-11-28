@@ -171,7 +171,7 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpo
         return rec, dict(success=False, steps=r.steps, err=None, wall=round(time.time() - t, 1), stop=stop, exp=exp,
                          replan=None, checkpoint=stopped, checkpoints=cps)
     if r.res is not None and r.res.done and not stop:
-        r.res = None   # the twin episode ends on success; keep stepping so the return move is recorded
+        r.res = None; r.ignore_done = True   # the twin episode ends on success; keep stepping so the return is recorded
     try:
         try:
             p, R = r.palm(); r.goto(np.r_[p[:2], max(p[2] + 0.12, RETURN_Z)], R)   # clear the fixture before the joint move
@@ -179,7 +179,7 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpo
             pass
         r.move(np.asarray(return_q, float)); r.hold(8, grip=1.0)
     except Exception as e:
-        err = err or f"return: {e!r}"
+        err = err or f"return: {e!r}"; print(f"[twin] return failed: {e!r}", flush=True)
     env.step = step0
     return rec, dict(success=goal_ok, steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=stop, exp=exp,
                      replan=replan, checkpoint=cps[-1] if cps else None, checkpoints=cps)
