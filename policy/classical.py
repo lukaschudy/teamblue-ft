@@ -22,6 +22,7 @@ import numpy as np
 from rc_sdk.policy import Policy
 from .parse import parse
 from .rcmodel import cell, embodiment
+from . import wristvision as wv
 
 HOME_Q = np.array(embodiment.HOME_Q)
 BASE_Z = cell.BASE_Z                      # world (table top z=0) = base frame + BASE_Z
@@ -211,6 +212,81 @@ class Script:
         self.line(np.array([target_xy[0], target_xy[1], z]), R, n=3)
         self.hold(4); self.hold(16, grip=1.0)
         self.line(np.array([target_xy[0], target_xy[1], 0.27]), R, n=2)
+
+
+SURVEY_TCP = np.array([0.66, -0.2, 0.55])
+FIX_TOP_LOCAL = np.array([0.0495, 0.0])   # block-top centre in the fixture frame
+FIX_TOP_BIAS = np.array([-0.0134, 0.0])       # calibrated (fixture frame)
+
+
+class ClassicalPolicyV2(Policy):
+    """submission_v2: wrist-camera survey (exact extrinsics from FK) -> plan -> stream."""
+
+    def load(self) -> None:
+        wd = weights_dir()
+        if not wd.is_dir() or not any(wd.iterdir()):
+            raise RuntimeError(f"{wd} is missing or empty")
+        self.planner = Planner(); self.cam = wv.WristCam(self.planner, BASE_Z)
+        q, ok = self.planner.ik(HOME_Q, SURVEY_TCP, down_frame(np.array([0, -1.0, 0])))
+        S = Script(self.planner); S.move(q); S.hold(8)
+        self.survey = S.actions; self.survey_q = S.q.copy()
+        self.plans: dict[str, list] = {}
+        print("[classical] submission_v2 loaded", flush=True)
+
+    def plan(self, obs) -> list:
+        img = decode(obs["images"]["wrist"])
+        q_meas = np.array(obs["proprio"]["joint_pos"], float)
+        self.cam.set_q(q_meas)
+        nominal_yaw = math.radians(cell.FIXTURE_NOMINAL["yaw_deg"])
+        est = wv.fixture_pose(img, self.cam, nominal_yaw)
+        if est is None:
+            fxy, fyaw = np.array(cell.FIXTURE_NOMINAL["xy"], float), nominal_yaw
+        else:
+            top, fyaw, _ = est
+            c, s = math.cos(fyaw), math.sin(fyaw); off = FIX_TOP_LOCAL + FIX_TOP_BIAS
+            fxy = top - np.array([c * off[0] - s * off[1], s * off[0] + c * off[1]])
+        parts = wv.find_parts(img, self.cam)
+        spec = parse(obs.get("instruction", ""))
+        S = Script(self.planner); S.q = self.survey_q.copy()
+        used = []
+        fx = np.array([math.cos(fyaw), math.sin(fyaw), 0.0])
+        for goal in spec["goals"]:
+            kind = goal["part"]["kind"]; seat = goal.get("seat")
+            if seat not in ("tray", "hex_pocket") or (kind == "bolt" and seat != "tray"):
+                continue
+            part = pick_part([p for p in parts if p not in used], kind, goal["part"].get("size"))
+            if part is None:
+                continue
+            used.append(part)
+            try:
+                S.pick(part, kind)
+                if seat == "tray":
+                    t = FIX["tray"]
+                    S.place(fixture_to_world(fxy, fyaw, [0.5 * sum(t["inner_x"]), 0.5 * sum(t["inner_y"])]), fx, 0.15)
+                else:
+                    pk = next(p for p in FIX["hex_pockets"] if p["id"] == "hex_m30")
+                    yaw = fyaw + math.pi / 6
+                    S.place(fixture_to_world(fxy, fyaw, pk["xy"]), np.array([math.cos(yaw), math.sin(yaw), 0]),
+                            pk["floor_z"] * MM + 0.03)
+            except RuntimeError as e:
+                print(f"[classical] plan failed: {e}", flush=True)
+                break
+        S.hold(30)
+        return S.actions
+
+    def act(self, obs: dict[str, Any]) -> dict[str, Any]:
+        ep, step = str(obs["episode_id"]), int(obs["step"])
+        n = len(self.survey)
+        if step < n:
+            acts = self.survey[step:min(step + 16, n)]
+        else:
+            if ep not in self.plans:
+                self.plans = {ep: self.plan(obs)}
+            acts = self.plans[ep][step - n:step - n + 16]
+        if not acts:
+            return {"type": "joint_delta", "values": [0.0] * 6, "gripper": 1.0}
+        return {"type": "action_chunk", "actions": [
+            {"type": "joint_delta", "values": [float(x) for x in dq], "gripper": float(g)} for dq, g in acts]}
 
 
 class ClassicalPolicy(Policy):
