@@ -1,0 +1,100 @@
+"""Perceived digital twin: build a vendored-engine scene from perception, run rcskills in it, record actions."""
+from __future__ import annotations
+import math, time
+import numpy as np, mujoco
+from .rcskills import core, skills
+from .twin.rc_twin.tasks.tabletop import TabletopEnv, TableTask, NOMINAL_POSE, KIT
+
+
+def _quat(R):
+    q = np.zeros(4); mujoco.mju_mat2Quat(q, np.asarray(R, float).reshape(9)); return q
+
+
+def _frame(x, z_hint=(0, 0, 1)):
+    x = np.asarray(x, float); x /= np.linalg.norm(x)
+    z = np.asarray(z_hint, float); z = z - x * (z @ x)
+    if np.linalg.norm(z) < 1e-6:
+        z = np.array([1.0, 0, 0]) - x * x[0]
+    z /= np.linalg.norm(z); y = np.cross(z, x)
+    return np.column_stack([x, y, z])
+
+
+def part_pose(h, fixture):
+    """Initial 6D pose for a hypothesis h (kind, state, xy, dir, yaw); physics settles the rest."""
+    part = KIT[h["kind"]]; xy = np.asarray(h["xy"], float)
+    if part.shape == "bolt":
+        d = np.r_[np.asarray(h["dir"], float), 0.0]
+        if h["state"] == "lying":
+            return np.r_[xy, part.across_flats / 2 + 0.002], _frame(d)
+        if h["state"] == "standing":
+            return np.r_[xy, part.length / 2 + 0.004], _frame([0, 0, -1.0], z_hint=(1, 0, 0))
+        # leaning: head on the table at the far end, shank tilted ~55 deg up toward the fixture
+        t = math.radians(55); L = part.length
+        x = np.r_[-d[:2] * math.cos(t), -math.sin(t)]   # body +x points to the head (down, away from fixture)
+        c = np.r_[xy, 0.5 * L * math.sin(t) + 0.012]
+        return c, _frame(x)
+    if part.shape == "nut":
+        if h["state"] == "on_edge":
+            ax = np.r_[np.asarray(h["dir"], float)[::-1] * [-1, 1], 0.0]   # nut axis across the blob
+            return _nut_edge(ax, part, xy)
+        yaw = h.get("yaw", 0.0)
+        return np.r_[xy, part.thickness / 2 + 0.001], _frame([math.cos(yaw), math.sin(yaw), 0.0])
+    yaw = h.get("yaw", 0.0)
+    return np.r_[xy, part.thickness / 2 + 0.001], _frame([math.cos(yaw), math.sin(yaw), 0.0])
+
+
+def _nut_edge(ax, part, xy):
+    z = ax / np.linalg.norm(ax); x = np.array([0, 0, -1.0]); y = np.cross(z, x)
+    return np.r_[xy, part.across_flats * 0.577 + 0.003], np.column_stack([x, y, z])
+
+
+SPOTS = ((0.62, -0.32), (0.84, -0.32), (0.70, -0.12), (0.92, -0.12))   # task-frame (pre LAYOUT_SHIFT) legal spawn spots; poses overridden
+
+
+def build_twin(hyps, goals, fixture, q, grip=1.0, settle_s=0.6):
+    """hyps: list of dict(id, kind, state, xy, dir|yaw). goals: engine Goal dicts using hyp ids.
+    fixture: (x, y, yaw rad). q: measured arm joints. Returns a reset TabletopEnv matching the estimate."""
+    spec = {"task_id": "twin", "kind": "tabletop", "visibility": "public", "instruction": "twin",
+            "description": "twin", "goals": goals,
+            "parts": [{"id": h["id"], "part": h["kind"],
+                       "spawn": {"xy": list(SPOTS[i]), "jitter": [0.01, 0.01], "yaw_deg": 0,
+                                 "yaw_jitter_deg": 180, "pose": "lying"}} for i, h in enumerate(hyps)]}
+    env = TabletopEnv(TableTask.from_json(spec, default_visibility="public")); env.render = False
+    fx = (fixture[0] - NOMINAL_POSE.x, fixture[1] - NOMINAL_POSE.y, math.degrees(fixture[2] - NOMINAL_POSE.yaw))
+    core.reset(env, 0, fixture=fx)
+    m, d = env.model, env.data
+    for h in hyps:
+        b = env.part_body[h["id"]]; j = m.body_jntadr[b]; a = m.jnt_qposadr[j]; va = m.jnt_dofadr[j]
+        p, R = part_pose(h, fixture)
+        d.qpos[a:a + 3] = p; d.qpos[a + 3:a + 7] = _quat(R); d.qvel[va:va + 6] = 0
+    n = len(q)
+    d.qpos[:n] = q; d.qvel[:n] = 0; d.ctrl[:n] = q
+    env.q_cmd = np.array(q, float); env.target = np.array(q, float)
+    mujoco.mj_forward(m, d)
+    for _ in range(int(settle_s / m.opt.timestep)):
+        d.qpos[:n] = q; d.qvel[:n] = 0
+        mujoco.mj_step(m, d)
+    mujoco.mj_forward(m, d)
+    return env
+
+
+def imagine(env, max_steps, budget_s=40.0):
+    """Run rcskills on the twin; returns recorded [(dq, grip)] and the twin outcome."""
+    rec = []; step0 = env.step
+
+    def step(a):
+        if time.time() - t > budget_s:
+            raise StopIteration("imagination budget")
+        rec.append((np.asarray(a.values, float).copy(), float(a.gripper)))
+        return step0(a)
+    env.step = step
+    t = time.time(); err = None
+    W = core.World(env, 0.0, 0.0, 0); r = core.Runner(env, W, max_steps=max_steps)
+    try:
+        skills.solve_episode(r)
+    except Exception as e:  # keep what was planned so far
+        err = repr(e)
+    env.step = step0
+    res = r.res
+    return rec, dict(success=bool(res and res.success), score=float(res.score) if res else 0.0,
+                     steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=env.protective_stop)
