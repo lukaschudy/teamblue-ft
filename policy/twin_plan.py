@@ -115,7 +115,7 @@ REPLAN_LAY = os.environ.get("RC_REPLAN_LAY", "1") == "1"   # split rounds after 
 TWIN_VMAX = float(os.environ.get("RC_TWIN_VMAX", "0.50"))
 
 
-def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=()):
+def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpoint=False, held=None):
     """Closed-loop round: run the twin's single goal with rcskills, then lift and return to `return_q`
     (the wrist survey pose) so the real robot can re-look. Returns recorded [(dq, grip)] and the outcome."""
     rec = []; exp = []; step0 = env.step; t = time.time(); fid = env.model.body("tool0").id
@@ -133,25 +133,43 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=()):
     W._opts["speed_limit"] = TWIN_VMAX   # real-arm speed runs up to ~35% above the twin's (contact, lag catch-up)
     W._opts["replan_after_lay"] = REPLAN_LAY; replan = None; cps = []
 
+    cur = [None]; stopped = None
+
     def on_checkpoint(name):   # rec[:k] brings the real arm to the hover; rec[k:] descends and places
-        pp, Rp = env.part_pose(name); pc, Rc = r.palm()
+        pp, Rp = env.part_pose(name); pc, Rc = r.palm(); g = cur[0]
         cps.append(dict(part=name, k=len(rec), xyz=[float(v) for v in pp], axis=[float(v) for v in Rp[:, 0]],
-                        normal=[float(v) for v in Rp[:, 2]], palm=[float(v) for v in pc]))
+                        normal=[float(v) for v in Rp[:, 2]], palm=[float(v) for v in pc],
+                        goal=None if g is None else dict(part=g.part, seat=g.seat, on=g.on, pose=g.pose),
+                        q_hover=[float(v) for v in r.q], Tp_pred=np.asarray(r.inhand).tolist()))
+        if checkpoint and held is None:
+            raise skills.Checkpoint(name)
     r.on_checkpoint = on_checkpoint
+    if held is not None:
+        _hold_part(env, r, held["part"], np.asarray(held["Tp"], float))
     try:
+        if held is not None and held.get("tilted"):   # in-hand look says tilted: put it down, re-perceive, retry
+            if env._parts[held["part"]].part.shape == "bolt":
+                skills.lay_down_bolt(r, held["part"])
+            raise skills.Replan(held["part"])
         for name in push_first:   # retry after an unexplained real miss: knock it over into a different state first
             try:
                 skills.push_over(r, name)
             except Exception as e:
                 r.log.append(f"push_first {name}: {e!r}")
         for g in skills.order_goals(env.task.goals):
-            skills.run_goal(r, g)
+            cur[0] = g; skills.run_goal(r, g)
         r.hold(6, grip=1.0)
+    except skills.Checkpoint as e:   # stop recording at the hover: the caller looks, measures, then finishes
+        stopped = cps[-1]
     except skills.Replan as e:   # bolt laid down for a regrasp: execute up to here, re-perceive, plan the rest
         replan = dict(name=e.name, xy=[float(v) for v in env.part_pose(e.name)[0][:2]])
     except Exception as e:
         err = repr(e)
     goal_ok = bool(r.res and r.res.success); stop = env.protective_stop
+    if stopped is not None:
+        env.step = step0
+        return rec, dict(success=False, steps=r.steps, err=None, wall=round(time.time() - t, 1), stop=stop, exp=exp,
+                         replan=None, checkpoint=stopped, checkpoints=cps)
     if r.res is not None and r.res.done and not stop:
         r.res = None   # the twin episode ends on success; keep stepping so the return move is recorded
     try:
@@ -165,3 +183,30 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=()):
     env.step = step0
     return rec, dict(success=goal_ok, steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=stop, exp=exp,
                      replan=replan, checkpoint=cps[-1] if cps else None, checkpoints=cps)
+
+
+def _hold_part(env, r, name, Tp, close_s=0.6, settle_s=0.3):
+    """Twin starts with `name` held at palm-frame pose Tp: pin it there while the fingers close, then let it settle."""
+    m, d = env.model, env.data; n = 6; q = d.qpos[:n].copy()
+    pc, Rc = r.palm(); Tw = np.eye(4); Tw[:3, :3], Tw[:3, 3] = Rc, pc; Tw = Tw @ Tp
+    b = env.part_body[name]; j = m.body_jntadr[b]; a = m.jnt_qposadr[j]; va = m.jnt_dofadr[j]
+    d.ctrl[env.grip_act] = env.grip_closed_ctrl
+    for i in range(int((close_s + settle_s) / m.opt.timestep)):
+        d.qpos[:n] = q; d.qvel[:n] = 0
+        if i * m.opt.timestep < close_s:
+            d.qpos[a:a + 3] = Tw[:3, 3]; d.qpos[a + 3:a + 7] = _quat(Tw[:3, :3]); d.qvel[va:va + 6] = 0
+        mujoco.mj_step(m, d)
+    mujoco.mj_forward(m, d)
+    pw, Rw = env.part_pose(name)
+    T_in = np.eye(4); T_in[:3, :3] = Rc.T @ Rw; T_in[:3, 3] = Rc.T @ (pw - pc)
+    r.held = name; r.inhand = T_in; r.grip = 0.0
+    r.grasp = skills.Grasp(pw, Rc, 0.5 * float(getattr(env._parts[name].part, "diameter", 0.01) or 0.01))
+
+
+def finish_from_hover(hyps, goals, fixture, q_hover, part, Tp_meas, return_q, max_steps, budget_s=20.0,
+                      tilted=False):
+    """Finish a goal from the pre-descent hover with a measured in-hand pose: the twin starts with the arm at
+    q_hover and `part` held at Tp_meas (palm frame, r.inhand convention), runs only the descent/insert/release
+    and the return to return_q. tilted: lay the part down instead (info["replan"] set) so the caller re-looks."""
+    env = build_twin(hyps, goals, fixture, q_hover)
+    return imagine_goal(env, return_q, max_steps, budget_s=budget_s, held=dict(part=part, Tp=Tp_meas, tilted=tilted))

@@ -125,6 +125,9 @@ def washer_grasps(W, name):
 # ---------------------------------------------------------------- pick
 class GraspSlip(RuntimeError): pass
 class NoGrasp(RuntimeError): pass
+class Checkpoint(RuntimeError):
+    """Stop the plan at the hover before a final place descent (imagine_goal(checkpoint=True))."""
+    def __init__(self, name): super().__init__(f"checkpoint before placing {name}"); self.name = name
 class Replan(RuntimeError):
     """Stop the plan here (e.g. a bolt just laid down for a regrasp): the real state must be re-perceived."""
     def __init__(self, name): super().__init__(f"replan after laying down {name}"); self.name = name
@@ -276,7 +279,17 @@ def pick(r: Runner, name, grasps, lift=0.10, approach=0.07):
 def checkpoint(r: Runner, name):
     """Hover just before a final place descent: the twin records the predicted held-part pose here."""
     cb = getattr(r, "on_checkpoint", None)
-    if cb is not None: cb(name)
+    if cb is not None and not getattr(r, "_no_cp", False): cb(name)
+
+def no_checkpoint(fn):
+    """Intermediate placements (laying a bolt down, standing it up on the table) are not goal checkpoints."""
+    import functools
+    @functools.wraps(fn)
+    def run(r, *a, **k):
+        old = getattr(r, "_no_cp", False); r._no_cp = True
+        try: return fn(r, *a, **k)
+        finally: r._no_cp = old
+    return run
 
 def release(r: Runner, name, back=0.08):
     r.settle()
@@ -653,6 +666,7 @@ def regrasp_yaws(r: Runner, name, spot, want):
         finally: del W.part_pose
     return ok
 
+@no_checkpoint
 @contact_capped
 def lay_down_bolt(r: Runner, name, want=None):
     """Put a held bolt down lying (head slightly low) on free table near where it was picked, clear of the
@@ -707,6 +721,8 @@ def head_sink(tp, seat):
 # ---------------------------------------------------------------- top-level skills
 def acquire(r: Runner, name, want="any", tries=3):
     """_acquire with re-planning from the new state when a grasp slips or a topple leaves the part tilted."""
+    if r.held == name and getattr(r, "inhand", None) is not None:   # resumed from a hover with the part in hand
+        return r.grasp, r.inhand
     k = pushes = 0
     while True:
         try: return _acquire(r, name, want)
@@ -872,6 +888,7 @@ def stand_grasps(W, name):
         gr = Grasp(g, down_frame(yaw_R(k * math.pi / 8)[:, 0]), 0.5 * tp.diameter); out.append(gr)
     return out
 
+@no_checkpoint
 @contact_capped
 def stand_up_on_table(r: Runner, name):
     """Lying bolt -> standing on its head on the table near where it lay (tilted tip grasp, rotate, put down)."""
