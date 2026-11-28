@@ -183,6 +183,9 @@ def goal_seats(obs):
         traceback.print_exc()
         return set()
 
+SEAT_PART = {"bore_m16": "bolt_m16x50", "bore_m24": "bolt_m24x70", "bore_m30": "bolt_m30x100",
+             "hex_m24": "nut_m24", "hex_m30": "nut_m30", "hex_m36": "nut_m36"}
+
 def check_goal_seats(goals, filled, hyps=(), seated_now=()):
     """Retarget a parsed fixture seat that is empty in the goal views to the one unclaimed goal-filled seat of its type."""
     if not filled:
@@ -466,7 +469,10 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             goals = resolve_goals(obs.get("instruction", ""), hyps, fixture, map_goals(spec, hyps))
             filled = goal_seats(obs) if self.use_net else set()
             print(f"[v5] goal-image seats {sorted(filled)}", flush=True)
-            goals = check_goal_seats(goals, filled, hyps, self.seated)
+            try:
+                goals = check_goal_seats([dict(g) for g in goals], filled, hyps, self.seated)
+            except Exception:
+                traceback.print_exc()
             base = {g["on"] for g in goals if g.get("on")}
             goals = sorted(goals, key=lambda g: 0 if g["part"] in base else 1)
             byid = {h["id"]: h for h in hyps}
