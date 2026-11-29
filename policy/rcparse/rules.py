@@ -38,6 +38,15 @@ def _norm(t):
     # named the base a washer goes `on` (the parser then picked either standing bolt)
     t = re.sub(r"\bthe ((?:smaller|smallest|larger|largest|bigger|biggest|shorter|shortest|longer|longest|thinner|thicker)) "
                r"of the (?:two|2|three|3) ((?:standing |upright |lying |leaning )?)(bolt|nut|washer)s\b", r"the \1 \2\3", t)
+    # "middle" always means the middle size: the engine's only position phrasings are 'nearer the tray / robot',
+    # so "the middle bolt" / "the middle hole" is the middle-sized one, never the one physically in the middle
+    t = re.sub(r"\b(?:mid|medium|intermediate)[- ]?(?:size|sized)\b", "middle-sized", t)
+    t = re.sub(r"\bneither[- ](?:the[- ])?(?:largest|biggest|longest)[- ]nor[- ](?:the[- ])?(?:smallest|shortest)\b", "middle-sized", t)
+    t = re.sub(r"\b(bolt|nut|washer|hole|pocket)s? of (?:the )?(?:middle|medium|intermediate) size\b", r"middle-sized \1", t)
+    t = re.sub(r"\bthe middle-sized (bolt|nut|washer|hole|pocket)\b", r"the middle-sized \1", t)
+    t = re.sub(r"\bthe (bolt|nut|washer|hole|pocket) of middle size\b", r"the middle-sized \1", t)
+    t = re.sub(r"\bthe middle ((?:hex )?(?:bolt|nut|washer|hole|pocket))\b", r"the middle-sized \1", t)
+    t = re.sub(r"\bthe ((?:hex )?(?:bolt|nut|washer|hole|pocket)) (?:that|which) is (?:the )?middle-sized(?: one)?\b", r"the middle-sized \1", t)
     t = re.sub(r"\bsecond[- ](?:largest|biggest|longest|widest)\b", "second-largest", t)
     t = re.sub(r"\bsecond[- ](?:smallest|shortest|tiniest|narrowest)\b", "second-smallest", t)
     t = re.sub(r"\bhex(?:agonal|-shaped| shaped)?[- ](?:holes?|recess(?:es)?|sockets?|slots?)\b", "pocket", t)
