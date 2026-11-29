@@ -239,7 +239,7 @@ def view_parts(det, cam, view):
     return out
 
 SEAT_PRIOR = int(os.environ.get("OPTC_SEAT_PRIOR", 1))
-VERT_XY = int(os.environ.get("OPTC_VERT_XY", 1))
+VERT_XY = int(os.environ.get("OPTC_VERT_XY", 0))   # v9 default 1: its upper-end re-cast moved standing bolts off by cm in wide views (washer-on-bolt and standing-bolt tasks scored lower); 0 = v8_1 behaviour
 CORNER_RING = int(os.environ.get("OPTC_CORNER_RING", 0))  # experimental; enable once validated
 CC_W = float(os.environ.get("OPTC_CC_W", 0.7))
 ORPHAN_HEAD_Z = float(os.environ.get("OPTC_ORPHAN_HEAD_Z", 0.08))

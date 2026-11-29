@@ -15,6 +15,7 @@ from ..twin.rc_twin.schema import JointDelta
 from ..twin.rc_twin.arm_limits import SAFETY_PLANES, BOX_BODIES, J1_RANGE, J3_RANGE, JOINT_STEP_CLAMP
 
 VMAX = 0.0495          # rad per step, under the 0.05 clamp
+IK_STRICT = os.environ.get("RC_IK_STRICT", "1") == "1"   # reject IK "solutions" rotated 180 deg from the target (zero error there)
 FIX_CLEAR = float(os.environ.get("RC_FIX_CLEAR", "0.0"))   # planner clearance (m) kept from fixture geoms: covers perceived-pose error
 FLANGE_STEP = 0.05     # m per 50 ms step: path cap only; the speed governor below is what keeps tool0 under the stop
 FLANGE_RAMP = 0.05     # m/step^2: per-step flange displacement growth cap (soft start)
@@ -151,7 +152,11 @@ class Planner:
             p, Rc = self.fk(q)
             ep = pos - p
             er = 0.5 * (np.cross(Rc[:, 0], R[:, 0]) + np.cross(Rc[:, 1], R[:, 1]) + np.cross(Rc[:, 2], R[:, 2]))
-            if np.linalg.norm(ep) < tol and np.linalg.norm(er) < rtol: return q, True
+            if np.linalg.norm(ep) < tol and np.linalg.norm(er) < rtol:
+                # er (sum of axis cross products) is zero for ANY 180 deg rotation as well: a "converged" pose can be
+                # flipped about some axis (seen: palm yawed 180 deg and tilted 14 deg at a washer grasp)
+                if not IK_STRICT or np.trace(Rc.T @ R) > 2.99: return q, True
+                if np.trace(Rc.T @ R) < 0: return q, False   # stuck at the flip: no gradient, let another seed try
             mujoco.mj_comPos(self.m, self.d); mujoco.mj_jacSite(self.m, self.d, jp, jr, self.site)
             J = np.vstack([jp[:, :6], jr[:, :6]]); e = np.concatenate([ep, er])
             dq = J.T @ np.linalg.solve(J @ J.T + 1e-4 * np.eye(6), e)
