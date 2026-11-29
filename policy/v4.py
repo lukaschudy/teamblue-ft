@@ -349,6 +349,7 @@ LAG_LOG = bool(_os.environ.get("RC_LAG_LOG"))
 CHAIN = _os.environ.get("RC_CHAIN", "1") == "1"            # next goal straight from the lift when it is safe (see _chain)
 CHAIN_DIST = float(_os.environ.get("RC_CHAIN_DIST", "0.10"))   # m, next part from the last pick and place spots
 CHAIN_RESERVE_S = float(_os.environ.get("RC_CHAIN_RESERVE", "20"))   # s of /act budget left, or no chaining
+LONG_FAIL = int(_os.environ.get("RC_LONG_FAIL", "400"))   # steps: a longer failing plan for an upright bolt is not run
 
 
 GHOST_CONF = float(os.environ.get("RC_GHOST_CONF", "0.85"))   # below this a detection may be a ghost
@@ -717,6 +718,10 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             except Exception:
                 traceback.print_exc(); rec, info = [], dict(err="twin build")
             stuck = "NoGrasp" in str(info.get("err")) or ("episode over" in str(info.get("err")) and not info.get("success"))
+            # a failing plan that runs on and on (seen: 853-856 steps of retries around a leaning M16 by the fixture,
+            # executed in full, then the step limit): do not run it, push the bolt over for real and look again
+            stuck = stuck or (LONG_FAIL > 0 and not info.get("success") and not info.get("replan")
+                              and info.get("err") is None and len(rec) > LONG_FAIL)
             if (stuck and h.get("state") in ("leaning", "standing") and "bolt" in tr["kind"]
                     and tr.get("real_pushes", 0) < 2):
                 # the twin finds no grasp where the bolt is (jammed against a turned fixture), or its pick/lay-down/
