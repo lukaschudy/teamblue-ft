@@ -29,6 +29,7 @@ PICK_CAP = __import__("os").environ.get("RC_PICK_CAP", "0") == "1"   # contact s
 HEAD_ONLY = __import__("os").environ.get("RC_HEAD_ONLY", "1") == "1"   # with HEAD_GRIP: no shank fallback grasps
 PRESHAPE_Z = 0.30     # palm height to reach before closing the fingers to a grasp pre-shape
 CONTACT_VMAX = float(__import__("os").environ.get("RC_CONTACT_VMAX", "0.40"))  # m/s flange ceiling while tipping/standing a part: contact jolts the real arm past the twin's
+NUT_SERVO = __import__("os").environ.get("RC_NUT_SERVO", "1") == "1"   # servo a nut / washer over its seat axis before letting go
 RESEAT = __import__("os").environ.get("RC_RESEAT", "1") == "1"   # take a bolt let go over its hole again, set it plumb
 EDGE_NUT_GRASP_SWEEP = (math.radians(-10), math.radians(10))
 
@@ -354,7 +355,7 @@ def expand_rolls(r, targets, axis, keep=2, n=24):
         sc.sort(key=lambda x: -x[0]); out += [t for _, _, t in sc[:keep]]
     return out
 
-def place_pose(r: Runner, name, targets, above=0.06, allow=(), release_back=0.08, roll=None):
+def place_pose(r: Runner, name, targets, above=0.06, allow=(), release_back=0.08, roll=None, servo_xy=None):
     """targets: candidate world part poses (4x4) at release. Moves the held part above, descends, releases."""
     Tp = r.inhand; best = None
     if roll is not None: targets = expand_rolls(r, targets, roll)
@@ -406,6 +407,13 @@ def place_pose(r: Runner, name, targets, above=0.06, allow=(), release_back=0.08
         pw, Rw = r.W.part_pose(name); pc, Rc = r.palm(); r.inhand = inv(T(pc, Rc)) @ T(pw, Rw)
         Tpalm = targets[bi] @ inv(r.inhand); pp, Rp = Tpalm[:3, 3], Tpalm[:3, :3]
         r.line(pp + UP * above, Rp, allow=(name, *allow))
+    if servo_xy is not None:   # the part over its seat axis, not just the palm over its planned pose
+        for _ in range(r.W._opts.get("servo_xy_it", 3)):
+            r.settle(nmax=10)
+            d = np.asarray(servo_xy, float) - r.W.part_pose(name)[0][:2]
+            if DEBUG: print(f"  servo_xy {name} off {np.round(1000*d, 2)} mm")
+            if np.linalg.norm(d) < r.W._opts.get("servo_xy_tol", 0.0004) or np.linalg.norm(d) > 0.01: break
+            pp = pp + np.r_[d, 0.0]; r.line(pp, Rp, allow=(name, *allow), vmax=0.02)
     release(r, name, release_back)
 
 
@@ -521,9 +529,16 @@ def insert_bolt(r: Runner, name, seat, rest, on=None):
     Tp = Tt.copy(); Tp[2, 3] += rise; M = Tp @ inv(r.inhand)
     r.line(M[:3, 3], M[:3, :3], allow=(name,), vmax=o.get("ins_vmax", 0.03))
     if o.get("servo_low", False): servo(rise, it=2, tol=0.0012)
-    reseat = not on and o.get("reseat", RESEAT)
-    release(r, name, o.get("reseat_back", 0.03) if reseat else o.get("ins_back", 0.08))
-    if reseat: reseat_bolt(r, name, seat)
+    # Reseat only where it can count: the engine ends the episode 6 steps after the last goal is met, before
+    # the pads could come back. An M30 lands plumb (its error is aim, not tilt).
+    reseat = not on and o.get("reseat", RESEAT) and tp.length <= 0.075
+    if not reseat:
+        release(r, name, o.get("ins_back", 0.08)); return
+    old = getattr(r, "ignore_done", False); r.ignore_done = True   # a one-goal twin round is "over" once it is met
+    try:
+        release(r, name, o.get("reseat_back", 0.03)); reseat_bolt(r, name, seat)
+    finally:
+        r.ignore_done = old
 
 def reseat_bolt(r: Runner, name, seat):
     """A bolt let go ~40 mm over its hole (the tilted pads keep it from going lower) lands on the 45 deg chamfer
@@ -546,9 +561,9 @@ def reseat_bolt(r: Runner, name, seat):
         r.grip = pre
         r.goto(c + UP * 0.03, Rg, allow=(name,), via_z=0.3)
         r.line(c, Rg, allow=(name,), vmax=0.03)
-        r.settle(); r.hold(CLOSE_STEPS, grip=0.0)   # closing, the pads drag the head ~1.5 mm down the chamfer
+        r.settle(); r.hold(o.get("reseat_close", 6), grip=0.0)   # closing, the pads drag the head ~1.5 mm down the chamfer
         r.line(c + UP * o.get("reseat_lift", 0.002), Rg, allow=(name,), vmax=0.02); r.settle()   # unload it
-        r.hold(OPEN_STEPS, grip=pre)
+        r.hold(o.get("reseat_open_steps", 4), grip=pre)
         r.line(c + UP * 0.05, Rg, allow=(name,))
     except RuntimeError as e:
         r.log.append(f"reseat {name}: {e}")
@@ -1083,7 +1098,7 @@ def to_hex(r: Runner, name, seat_id):
     z = seat.top_z + 0.5 * tp.thickness + W._opts.get("nut_rise", 0.004)
     targets = [T(np.array([seat.xy[0], seat.xy[1], z]), yaw_R(yaw0 + k * math.pi / 3)) for k in range(6)]
     targets += [T(t[:3, 3], t[:3, :3] @ np.diag([1, -1, -1.])) for t in targets]   # either face down
-    place_pose(r, name, targets, above=0.05)
+    place_pose(r, name, targets, above=0.05, servo_xy=seat.xy if W._opts.get("nut_servo", NUT_SERVO) else None)
     for _ in range(W._opts.get("nudges", 2)):
         wait_still(r, name)
         if not nut_perched(W, name, seat): break
@@ -1131,7 +1146,7 @@ def washer_over_hole(r: Runner, name, seat_id):
     for k, rise in enumerate(r.W._opts.get("washer_rises", (0.003, 0.006, 0.010))):
         z = seat.top_z + 0.5 * tp.thickness + rise
         targets = [T(np.array([seat.xy[0], seat.xy[1], z]), yaw_R(k * math.pi / 6) @ Rw) for k in range(12)]
-        try: return place_pose(r, name, targets, above=0.04)
+        try: return place_pose(r, name, targets, above=0.04, servo_xy=seat.xy if r.W._opts.get("washer_servo", NUT_SERVO) else None)
         except RuntimeError:
             if k == 2: raise
 

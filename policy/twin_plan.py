@@ -127,6 +127,7 @@ def imagine(env, max_steps, budget_s=40.0):
                      steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=env.protective_stop)
 
 
+LAST_GOAL = True   # this round's goal is the episode's last open one (set by the caller)
 TRAY_SLOT = (0, 1)   # (index, count) of this tray goal among the episode's tray goals; spreads parts like the goal image
 RETURN_Z = float(os.environ.get("RC_RETURN_Z", "0.40"))   # palm height before the joint-space return to the survey pose
 REPLAN_LAY = os.environ.get("RC_REPLAN_LAY", "1") == "1"   # split rounds after a lay-down (real bolt may not lie as planned)
@@ -136,14 +137,14 @@ TWIN_VMAX = float(os.environ.get("RC_TWIN_VMAX", "0.50"))
 def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpoint=False, held=None):
     """Closed-loop round: run the twin's single goal with rcskills, then lift and return to `return_q`
     (the wrist survey pose) so the real robot can re-look. Returns recorded [(dq, grip)] and the outcome."""
-    rec = []; exp = []; step0 = env.step; t = time.time(); fid = env.model.body("tool0").id
+    rec = []; exp = []; step0 = env.step; t = time.time(); fid = env.model.body("tool0").id; met = [False]
 
     def step(a):
         if time.time() - t > budget_s:
             raise StopIteration("imagination budget")
         rec.append((np.asarray(a.values, float).copy(), float(a.gripper)))
         try:
-            return step0(a)
+            res = step0(a); met[0] = met[0] or bool(res.success); return res   # met at any point of the round
         finally:   # twin arm state after this action: what the real proprio should read (lag guard)
             exp.append((env.data.qpos[:6].copy(), float(env.data.xpos[fid][2])))
     env.step = step
@@ -151,6 +152,7 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpo
     W._opts["speed_limit"] = TWIN_VMAX   # real-arm speed runs up to ~35% above the twin's (contact, lag catch-up)
     W._opts["tray_slot"] = TRAY_SLOT
     W._opts["replan_after_lay"] = REPLAN_LAY; replan = None; cps = []
+    W._opts["reseat"] = skills.RESEAT and not LAST_GOAL   # a bolt reseat after the episode's last goal comes too late
 
     cur = [None]; stopped = None
 
@@ -184,7 +186,7 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpo
         replan = dict(name=e.name, xy=[float(v) for v in env.part_pose(e.name)[0][:2]])
     except Exception as e:
         err = repr(e)
-    goal_ok = bool(r.res and r.res.success); stop = env.protective_stop
+    goal_ok = bool(r.res and r.res.success) or met[0]; stop = env.protective_stop
     if stopped is not None:
         env.step = step0
         return rec, dict(success=False, steps=r.steps, err=None, wall=round(time.time() - t, 1), stop=stop, exp=exp,
@@ -229,3 +231,32 @@ def finish_from_hover(hyps, goals, fixture, q_hover, part, Tp_meas, return_q, ma
     and the return to return_q. tilted: lay the part down instead (info["replan"] set) so the caller re-looks."""
     env = build_twin(hyps, goals, fixture, q_hover)
     return imagine_goal(env, return_q, max_steps, budget_s=budget_s, held=dict(part=part, Tp=Tp_meas, tilted=tilted))
+
+
+def imagine_push(env, return_q, name, budget_s=8.0):
+    """Record only a push-over of `name` (skills.push_over: sweep it along the table away from the fixture), then
+    the return to `return_q`. For a part the twin cannot pick where it is (a leaning bolt jammed against a turned
+    fixture): executing the push changes its state so the next round, after a fresh look, can pick it."""
+    rec = []; exp = []; step0 = env.step; t = time.time(); fid = env.model.body("tool0").id; err = None
+
+    def step(a):
+        if time.time() - t > budget_s:
+            raise StopIteration("imagination budget")
+        rec.append((np.asarray(a.values, float).copy(), float(a.gripper)))
+        try:
+            return step0(a)
+        finally:
+            exp.append((env.data.qpos[:6].copy(), float(env.data.xpos[fid][2])))
+    env.step = step
+    W = core.World(env, 0.0, 0.0, 0); r = core.Runner(env, W, max_steps=10_000)
+    # the real arm runs up to ~20% faster than the twin near contact (a push at the twin's 0.5 m/s hit 0.609 m/s,
+    # over the 0.6 m/s protective stop): the whole push round runs slow
+    W._opts["speed_limit"] = min(TWIN_VMAX, 0.30); W._opts["contact_vmax"] = 0.25; r.ignore_done = True
+    try:
+        skills.push_over(r, name)
+        p, R = r.palm(); r.goto(np.r_[p[:2], max(p[2] + 0.12, RETURN_Z)], R)
+        r.move(np.asarray(return_q, float)); r.hold(8, grip=1.0)
+    except Exception as e:
+        err = repr(e)
+    env.step = step0
+    return rec, dict(err=err, exp=exp)
