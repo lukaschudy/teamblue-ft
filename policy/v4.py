@@ -348,6 +348,7 @@ LAG_CHUNK = int(_os.environ.get("RC_LAG_CHUNK", "4"))
 LAG_LOG = bool(_os.environ.get("RC_LAG_LOG"))
 CHAIN = _os.environ.get("RC_CHAIN", "1") == "1"            # next goal straight from the lift when it is safe (see _chain)
 CHAIN_DIST = float(_os.environ.get("RC_CHAIN_DIST", "0.10"))   # m, next part from the last pick and place spots
+CHAIN_RESERVE_S = float(_os.environ.get("RC_CHAIN_RESERVE", "20"))   # s of /act budget left, or no chaining
 
 
 GHOST_CONF = float(os.environ.get("RC_GHOST_CONF", "0.85"))   # below this a detection may be a ghost
@@ -775,7 +776,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 break
             k = int(info["k_lift"]); rem = remaining - k
             budget = min(25.0, self.ACT_BUDGET_S - self.t_act - 5.0 - (time.time() - self._round_t0))
-            if rem < 300 or budget < 5.0:
+            if rem < 300 or budget < CHAIN_RESERVE_S:   # keep wall time for the goals after this one
                 break
             g2 = {kk: v for kk, v in nxt["goal"].items() if kk in ("seat", "pose")}; g2["part"] = h2["id"]
             try:
@@ -787,14 +788,18 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 rec2, info2 = imagine_goal(env, self.survey_q, rem - 20, budget_s=budget)
             except Exception:
                 traceback.print_exc(); break
-            ok = bool(rec2) and info2.get("success") and not info2.get("stop")
+            # executed as any round would be: a success, or a plan without error (a lay-down for a regrasp)
+            ok = bool(rec2) and not info2.get("stop") and (info2.get("success") or info2.get("err") is None)
             print(f"[chain] step {step} after {tr['goal']} -> {g2} from the lift (+{k} steps), {1000 * d:.0f} mm from "
                   f"the last pick/place: {'chained' if ok else 'not chained'} "
                   f"{ {kk: info2.get(kk) for kk in ('success', 'steps', 'err', 'wall', 'stop')} }", flush=True)
             if not ok:
                 break
-            nxt["tries"] += 1; nxt["xy"] = np.asarray(h2["xy"]); nxt["h"] = dict(h2); nxt["last_ok"] = True
-            nxt["chained"] = True
+            nxt["tries"] += 1; nxt["xy"] = np.asarray(h2["xy"]); nxt["h"] = dict(h2)
+            nxt["last_ok"] = bool(info2.get("success")); nxt["chained"] = True
+            if info2.get("replan") and nxt.get("replans", 0) < 2:   # laid down for a regrasp: look again after it
+                nxt["replans"] = nxt.get("replans", 0) + 1; nxt["xy"] = np.asarray(info2["replan"]["xy"])
+                nxt["h0"] = dict(nxt["h0"], xy=list(info2["replan"]["xy"]), state="lying")
             self.rounds.append((nxt["kind"], nxt["tries"], {kk: info2.get(kk) for kk in ("success", "steps", "err", "wall", "stop")}))
             rec = rec[:k] + list(rec2)   # the next twin starts in the arm state at the lift: no hold in between
             exp = exp[:k] + list(info2.get("exp") or [])
