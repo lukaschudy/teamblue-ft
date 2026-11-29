@@ -530,8 +530,9 @@ def insert_bolt(r: Runner, name, seat, rest, on=None):
     r.line(M[:3, 3], M[:3, :3], allow=(name,), vmax=o.get("ins_vmax", 0.03))
     if o.get("servo_low", False): servo(rise, it=2, tol=0.0012)
     # Reseat only where it can count: the engine ends the episode 6 steps after the last goal is met, before
-    # the pads could come back. An M30 lands plumb (its error is aim, not tilt).
-    reseat = not on and o.get("reseat", RESEAT) and tp.length <= 0.075
+    # the pads could come back. Only the M16 (50 mm): measured on 7eee4ca, M24s reseated came out no better
+    # (q 0.92 -> 0.90) and an M30 lands plumb (its error is aim, not tilt).
+    reseat = not on and o.get("reseat", RESEAT) and tp.length <= o.get("reseat_max_len", 0.055)
     if not reseat:
         release(r, name, o.get("ins_back", 0.08)); return
     old = getattr(r, "ignore_done", False); r.ignore_done = True   # a one-goal twin round is "over" once it is met
