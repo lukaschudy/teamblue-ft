@@ -242,8 +242,12 @@ def parser_net(text, spec, out, info, ground):
         return out, spec, info
 
 
+LAST_RESOLVE = {"absent": []}   # kinds of named parts the last resolve_goals call found no candidate for
+
+
 def resolve_goals(text, hyps, fixture, legacy):
     """New parser (rcparse) grounded on perceived parts; missing slots fall back to the legacy mapping."""
+    LAST_RESOLVE.update(absent=[])
     try:
         from .twin.rc_twin.tasks.fixture import FixturePose, seats_for, FIXTURE_SPEC
         spec = rc_parse(text)
@@ -275,6 +279,9 @@ def resolve_goals(text, hyps, fixture, legacy):
         if spec.get("source") == "rules":
             out, spec, info = parser_net(text, spec, out, info, ground)
         print(f"[v4] rcparse {spec.get('source')} goals={out} info={info}", flush=True)
+        # a named part with no candidate at all in this look (not merely ambiguous), and no goal made up for it
+        absent = [u[1]["kind"] for u in info.get("unresolved", ()) if u[0] in ("part", "on") and u[-1] == 0]
+        LAST_RESOLVE.update(absent=absent if len(out) < len(info.get("spec_index", ())) else [])
         return out or legacy
     except Exception:
         traceback.print_exc()
@@ -471,11 +478,38 @@ def merge_duplicates(hyps):
     return keep
 
 
+def merge_looks(looks, absent):
+    """Detections of several looks -> one list. The first look stays as it is (the goals it resolved keep their
+    parts); a later look only adds parts that are new: a detection of the same family within 4 cm, or of any kind
+    within 2 cm, of a kept one is that part again. One exception: when the later reading is of a family the
+    instruction names but no look found (`absent`), it replaces an earlier reading of another family there (a bolt
+    read as a nut in the first look)."""
+    fam = lambda h: h["kind"].split("_")[0]
+    keep = [dict(h) for h in looks[0]]
+    for hs in looks[1:]:
+        for h in hs:
+            near = [k for k in keep if float(np.linalg.norm(np.asarray(k["xy"]) - np.asarray(h["xy"]))) <
+                    (0.04 if fam(k) == fam(h) else 0.02)]
+            if not near:
+                keep.append(dict(h)); continue
+            k = near[0]
+            if fam(h) != fam(k) and fam(h) in absent and fam(k) not in absent:
+                print(f"[v4r] look: {k['kind']} {k['state']} at {np.round(k['xy'], 3).tolist()} re-read as {h['kind']} "
+                      f"{h['state']}", flush=True)
+                keep[keep.index(k)] = dict(h)
+    for i, h in enumerate(keep):
+        h["id"] = f"p{i}"
+    return keep
+
+
 class ClassicalPolicyV4R(ClassicalPolicyV4):
     """submission_v4 with replay-and-retry: run one goal in the twin, execute it on the robot, return to the
     wrist survey pose, re-perceive; a goal whose part is still on the table is re-planned from the new view."""
     MAX_TRIES = 3
     ACT_BUDGET_S = 48.0
+    # looks when a part the instruction names is in no detection (palm xyz, finger direction; perception.world.SURVEY_POSES
+    # 2 and 1): farther out with the camera on the far side (8 steps), then the v2 survey pose, tool turned back (~70 steps)
+    EXTRA_LOOKS = [((0.80, -0.20, 0.50), (0, 1)), ((0.66, -0.20, 0.55), (0, -1))]
 
     def load(self):
         super().load(); self._cur = None; self.use_net = False
@@ -522,6 +556,23 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             if ok:
                 S = Script(self.planner); S.move(q); S.hold(8)
                 self.survey = S.actions; self.survey_q = S.q.copy()
+        self.extra_looks = []   # second look: other survey poses (perception/ACCURACY.md: 3 poses miss 0 of 303 parts)
+        if self.use_net and os.environ.get("RC_EXTRA_LOOKS", "1") == "1":
+            try:
+                from .classical import down_frame, HOME_Q
+                prev = np.asarray(self.survey_q, float)
+                for pos, d in self.EXTRA_LOOKS:
+                    # the IK's orientation error vanishes at a 180 deg turn: seed fingers -y from HOME (as the v2 survey)
+                    seed = self.survey_q if d[1] > 0 else HOME_Q
+                    q2, ok = self.planner.ik(seed, np.array(pos, float), down_frame(np.array([d[0], d[1], 0.0])))
+                    _, R = self.planner.fk(q2)
+                    ok = ok and float(R[0, 1] * d[0] + R[1, 1] * d[1]) > 0.9
+                    path_ok = ok and all(self.planner.safe(prev + t * (q2 - prev)) for t in np.linspace(0, 1, 11))
+                    if path_ok:
+                        self.extra_looks.append(q2); prev = q2
+                    print(f"[v4r] extra look {pos} fingers {d}: {'ok' if path_ok else 'unreachable or unsafe'}", flush=True)
+            except Exception:
+                traceback.print_exc()
         print(f"[v4r] loaded, net perception {self.use_net}, survey steps {len(self.survey)}", flush=True)
 
     def perceive(self, obs):
@@ -551,9 +602,17 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         self.q_cmd = np.array(HOME_Q, float)   # the controller's commanded target: HOME + all deltas sent
         self.exp = []; self.exp_last = None; self._round_exp = None
         self.wob_look = None
+        self.looks = []; self.looks_seated = []; self.looks_absent = []
 
     def wants_image(self):
         return getattr(self, "_next_step", 0) >= len(self.survey) and not self.queue and not self.finished
+
+    def _look_motion(self, q_look):
+        """From the commanded pose to another survey pose, then hold for a still frame."""
+        from .classical import Script
+        S = Script(self.planner); S.q = self.q_cmd.copy(); S.grip = 1.0
+        S.move(np.asarray(q_look, float)); S.hold(8)
+        return list(S.actions)
 
     def _pull_back(self, qr):
         """Re-target the controller to where the arm is, open, lift 10 cm, return to the survey pose."""
@@ -659,11 +718,28 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         fixture, hyps = self.perceive(obs)
         first = self.tracks is None
         if first:
-            self.fix0 = fixture
+            if self.fix0 is None:
+                self.fix0 = fixture
+            fixture = self.fix0   # a later look keeps the first look's fixture (the pose the survey is made for)
+            if self.looks:
+                hyps = merge_looks(self.looks + [hyps], self.looks_absent)
+                self.seated = list({(k, st): (k, st, c) for k, st, c in self.looks_seated + list(self.seated)}.values())
+                print(f"[v4r] look {len(self.looks) + 1}: merged parts "
+                      f"{[(h['kind'], h['state'], np.round(h['xy'], 3).tolist()) for h in hyps]}", flush=True)
             spec = parse(obs.get("instruction", ""))
             hyps = reinterpret(spec, hyps); self.spec = spec
             hp = parse_view(hyps)   # the parser must not see low-confidence look-alikes of a confident part
             goals = resolve_goals(obs.get("instruction", ""), hp, fixture, map_goals(spec, hp))
+            absent = list(LAST_RESOLVE["absent"])
+            if (absent and len(self.looks) < len(getattr(self, "extra_looks", ())) and remaining > 600
+                    and self.t_act < 25.0):
+                # a part the instruction names is in no detection: look again from another survey pose before planning
+                # (the first look was the only one; 26 of 30 such starts ended without moving)
+                self.looks.append([dict(h) for h in hyps]); self.looks_absent = absent
+                self.looks_seated = list(self.seated)
+                print(f"[v4r] step {step} no {absent} in the look: another look from extra pose {len(self.looks)}", flush=True)
+                self.tracks = None
+                return self._look_motion(self.extra_looks[len(self.looks) - 1])
             filled = goal_seats(obs) if self.use_net else set()
             print(f"[v5] goal-image seats {sorted(filled)}", flush=True)
             try:
