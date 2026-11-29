@@ -22,8 +22,9 @@ def _norm(t):
     t = " " + t.lower().strip().rstrip(".?!") + " "
     t = t.replace("×", "x").replace("’", "'")
     t = re.sub(r"\bm(\d\d)\s*x\s*\d+\b", r"m\1", t)
-    # "the 16 mm bolt" / "16-millimetre nut": a fastener named by its nominal size (holes keep their bore in mm)
-    t = re.sub(r"\b(\d\d)[- ]?(?:mm|millimet(?:er|re)s?)[- ](bolt|nut|washer)s?\b", r"m\1 \2", t)
+    # "the 16 mm bolt" / "16-millimetre nut": a fastener named by its nominal size (holes keep their bore in mm);
+    # only kit sizes, so "the 50 mm / 70 mm bolt" stays a bolt length
+    t = re.sub(r"\b(12|16|20|24|30|33|36)[- ]?(?:mm|millimet(?:er|re)s?)[- ](bolt|nut|washer)s?\b", r"m\1 \2", t)
     # "the nut that fits the larger bolt": a size reference to the matching bolt, not a second goal
     t = re.sub(r"\b(nut|washer) (?:that|which) (?:fits|matches|goes (?:on|with)|belongs (?:on|to|with)) the "
                r"(m\d\d|smaller|smallest|larger|largest|shorter|shortest|longer|longest|bigger|biggest|thinner|thicker) bolt\b",
