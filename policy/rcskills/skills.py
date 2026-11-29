@@ -11,6 +11,11 @@ UP = np.array([0., 0., 1.])
 DEBUG = False
 CLOSE_STEPS = 12
 OPEN_STEPS = 8
+# Fingers wait on events, not counts (twin-measured, then GRIP_MARGIN extra steps for the real arm): a grasp holds until
+# the fingers have stopped on the part, a release until they are off it; CLOSE_STEPS / OPEN_STEPS stay the ceilings.
+FAST_GRIP = __import__("os").environ.get("RC_FAST_GRIP", "1") == "1"
+GRIP_MARGIN = int(__import__("os").environ.get("RC_GRIP_MARGIN", "2"))
+CLOSE_MIN = 3
 TIP_CLEAR = 0.0015          # pad tip above the table when closed
 
 def unit(v): v = np.asarray(v, float); return v / np.linalg.norm(v)
@@ -203,6 +208,28 @@ def check_held(r: Runner, name, tol=0.04):
     if np.linalg.norm(p - exp) > tol:
         raise PartDropped(f"{name} dropped: {1000*np.linalg.norm(p - exp):.0f} mm from the in-hand model")
 
+def _drivers(env):
+    m = env.model
+    return [int(m.jnt_dofadr[m.joint(f"gripper/{side}_driver_joint").id]) for side in ("right", "left")]
+
+def close_on(r: Runner, name, grip):
+    """Close to `grip` and stand still until the fingers have stopped on the part (+ GRIP_MARGIN), <= CLOSE_STEPS."""
+    if not FAST_GRIP: r.hold(CLOSE_STEPS, grip=grip); return
+    r.grip = grip; dofs = _drivers(r.env)
+    for i in range(1, CLOSE_STEPS + 1):
+        r.hold(1)
+        if i >= CLOSE_MIN and name in r.env._contact_parts() and np.abs(r.env.data.qvel[dofs]).max() < 0.05:
+            r.hold(min(GRIP_MARGIN, CLOSE_STEPS - i)); return
+
+def open_off(r: Runner, name):
+    """Open fully and stand still until the fingers are off the part (+ GRIP_MARGIN), <= OPEN_STEPS."""
+    if not FAST_GRIP: r.hold(OPEN_STEPS, grip=1.0); return
+    r.grip = 1.0
+    for i in range(1, OPEN_STEPS + 1):
+        r.hold(1)
+        if name not in r.env._contact_parts():
+            r.hold(min(GRIP_MARGIN, OPEN_STEPS - i)); return
+
 def wait_fingers(r: Runner, nmax=14, tol=0.02):
     """Hold until the gripper joints stop moving toward the commanded opening."""
     m = r.env.model
@@ -289,7 +316,7 @@ def _pick_close(r: Runner, name, gr, pi, Ri, lift):
         pl, Rl = r.palm(); r.line(pl - Rl[:, 2] * 0.06, Rl, allow=(name,))
         raise GraspSlip(f"pick {name}: part disturbed during the approach")
     if DEBUG: print(f"  pre-close {name} step {r.steps} axis {np.round(R0[:,0],2)} pos {np.round(p0,3)}")
-    r.hold(CLOSE_STEPS, grip=hold_grip(r.W.part(name), gr))
+    close_on(r, name, hold_grip(r.W.part(name), gr))
     p, R = r.W.part_pose(name)
     ax = 0 if r.W.part(name).shape == "bolt" else 2
     moved = math.degrees(math.acos(np.clip(abs(R0[:, ax] @ R[:, ax]), -1, 1)))
@@ -330,7 +357,7 @@ def release(r: Runner, name, back=0.08):
     r.settle()
     if DEBUG:
         p, R = r.env.part_pose(name); print(f"  release {name} step {r.steps} pos {np.round(p,3)} axis {np.round(R[:,0],2)} z {np.round(R[:,2],2)}")
-    r.hold(OPEN_STEPS, grip=1.0)
+    open_off(r, name)
     r.held = None
     p, R = r.palm()
     for q in (p - R[:, 2] * back * 0.5 + UP * back * 0.5, p + UP * back * 0.7, p + UP * back * 0.3):

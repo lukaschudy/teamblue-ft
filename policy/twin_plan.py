@@ -131,6 +131,7 @@ TRAY_SLOT = (0, 1)   # (index, count) of this tray goal among the episode's tray
 RETURN_Z = float(os.environ.get("RC_RETURN_Z", "0.40"))   # palm height before the joint-space return to the survey pose
 REPLAN_LAY = os.environ.get("RC_REPLAN_LAY", "1") == "1"   # split rounds after a lay-down (real bolt may not lie as planned)
 TWIN_VMAX = float(os.environ.get("RC_TWIN_VMAX", "0.50"))
+LOOK_HOLD = int(os.environ.get("RC_LOOK_HOLD", "3"))   # still steps at the survey pose before the next image (was 8)
 
 
 def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpoint=False, held=None):
@@ -196,7 +197,7 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpo
             p, R = r.palm(); r.goto(np.r_[p[:2], max(p[2] + 0.12, RETURN_Z)], R)   # clear the fixture before the joint move
         except Exception:
             pass
-        r.move(np.asarray(return_q, float)); r.hold(8, grip=1.0)
+        r.move(np.asarray(return_q, float)); r.hold(LOOK_HOLD, grip=1.0)
     except Exception as e:
         err = err or f"return: {e!r}"; print(f"[twin] return failed: {e!r}", flush=True)
     env.step = step0
