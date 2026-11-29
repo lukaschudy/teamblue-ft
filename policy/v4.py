@@ -1,7 +1,7 @@
 """submission_v3: wrist-survey perception -> perceived digital twin (vendored engine) -> rcskills in imagination
 -> recorded joint deltas streamed in 16-action chunks. Falls back to the v2 script if the twin cannot plan."""
 from __future__ import annotations
-import math, re, time, traceback
+import math, os, re, time, traceback
 import numpy as np
 import cv2
 from .classical import ClassicalPolicyV2, decode, FIX_TOP_LOCAL, FIX_TOP_BIAS
@@ -348,6 +348,82 @@ LAG_CHUNK = int(_os.environ.get("RC_LAG_CHUNK", "4"))
 LAG_LOG = bool(_os.environ.get("RC_LAG_LOG"))
 
 
+GHOST_CONF = float(os.environ.get("RC_GHOST_CONF", "0.85"))   # below this a detection may be a ghost
+
+
+def parse_view(hyps, sure=0.95):
+    """Hypotheses the instruction is resolved against: drop a low-confidence detection (< GHOST_CONF) when a
+    confident one (>= sure) of the same family (bolt / nut / washer) exists. A ghost bolt (e.g. a scene
+    artifact read as an M24) otherwise makes "the bolt" ambiguous and the parser drops that goal. The
+    dropped ones stay in the twin as obstacles."""
+    conf = lambda h: float(h.get("blob", {}).get("conf", 1.0))
+    fam = lambda h: h["kind"].split("_")[0]
+    keep = []
+    for h in hyps:
+        if conf(h) < GHOST_CONF and any(fam(x) == fam(h) and x is not h and conf(x) >= sure for x in hyps):
+            print(f"[v4r] parse: ignoring {h['id']} ({h['kind']} {h['state']} at {np.round(h['xy'], 3).tolist()}, "
+                  f"conf {conf(h):.2f}) as a likely ghost", flush=True)
+            continue
+        keep.append(h)
+    return keep
+
+
+def prefer_confident(goals, hyps, margin=0.15):
+    """Two detections of the same kind and only one named: take the confident one. A low-confidence twin is often
+    a ghost (e.g. a part that fell through the table, seen through the top), and planning on it loops forever."""
+    byid = {h["id"]: h for h in hyps}
+    conf = lambda h: float(h.get("blob", {}).get("conf", 1.0))
+    used = {g["part"] for g in goals} | {g.get("on") for g in goals if g.get("on")}
+    out = []
+    for g in goals:
+        h = byid.get(g["part"])
+        if h is not None and conf(h) < GHOST_CONF:
+            alts = [x for x in hyps if x["kind"] == h["kind"] and x["id"] not in used and conf(x) >= conf(h) + margin]
+            if alts:
+                a = max(alts, key=conf)
+                print(f"[v4r] goal part {h['id']} ({h['kind']} {h['state']}, conf {conf(h):.2f}) looks like a ghost: "
+                      f"using {a['id']} ({a['state']}, conf {conf(a):.2f})", flush=True)
+                used.discard(h["id"]); used.add(a["id"]); g = dict(g, part=a["id"])
+        out.append(g)
+    return out
+
+
+def _footprint(kind, state):
+    """Radius (m) of a part's footprint on the table: two parts of one kind closer than twice this would overlap."""
+    from .twin.rc_twin.tasks.tabletop import KIT
+    tp = KIT.get(kind)
+    if tp is None:
+        return 0.0
+    if tp.shape == "bolt":
+        # a standing bolt's xy comes from its head seen at an angle: duplicates land 3.5-4.6 cm apart for an M30
+        # (head 4.6 cm across); two real standing bolts that close would have their heads touching, so allow 40%
+        return 0.7 * tp.across_flats if state in ("standing", "head_up") else 0.0075   # lying bolts can lie side by side
+    if tp.shape == "nut":
+        return 0.5 * tp.across_flats
+    return 0.5 * (tp.outer_diameter or 0.0)
+
+
+def merge_duplicates(hyps):
+    """One part detected twice (e.g. a standing bolt seen from the wider judged camera angles: two 'standing M30
+    bolts' 3.5 cm apart) makes 'the standing bolt' ambiguous, the parser drops the goal and the episode does
+    nothing. Two detections of one kind closer than their footprints allow are one part: keep the more confident."""
+    conf = lambda h: float(h.get("blob", {}).get("conf", 1.0))
+    keep = []
+    for h in sorted(hyps, key=conf, reverse=True):
+        dup = next((k for k in keep if k["kind"] == h["kind"] and float(np.linalg.norm(np.asarray(k["xy"]) - np.asarray(h["xy"])))
+                    < _footprint(h["kind"], h["state"]) + _footprint(k["kind"], k["state"])), None)
+        if dup is not None:
+            print(f"[v4r] merging duplicate {h['kind']} {h['state']} at {np.round(h['xy'], 3).tolist()} (conf {conf(h):.2f}) "
+                  f"into the one at {np.round(dup['xy'], 3).tolist()} (conf {conf(dup):.2f})", flush=True)
+            continue
+        keep.append(h)
+    order = {id(h): i for i, h in enumerate(hyps)}   # keep the perception order; ids stay p0, p1, ...
+    keep.sort(key=lambda h: order[id(h)])
+    for i, h in enumerate(keep):
+        h["id"] = f"p{i}"
+    return keep
+
+
 class ClassicalPolicyV4R(ClassicalPolicyV4):
     """submission_v4 with replay-and-retry: run one goal in the twin, execute it on the robot, return to the
     wrist survey pose, re-perceive; a goal whose part is still on the table is re-planned from the new view."""
@@ -408,8 +484,9 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 out = net_hyps(obs, side=self.net_gpu or self.t_act < 25.0)   # CPU fallback: wrist only late on
                 if out is not None:
                     fixture, hyps, ms, self.seated = out
+                    hyps = merge_duplicates(hyps)
                     print(f"[v4r] net {ms:.0f} ms fixture {np.round(fixture, 4)} parts "
-                          f"{[(h['kind'], h['state'], np.round(h['xy'], 3).tolist()) for h in hyps]} seated {self.seated}", flush=True)
+                          f"{[(h['kind'], h['state'], np.round(h['xy'], 3).tolist(), round(float(h.get('blob', {}).get('conf', 1.0)), 2)) for h in hyps]} seated {self.seated}", flush=True)
                     return tuple(fixture), hyps
             except Exception:
                 traceback.print_exc()
@@ -421,6 +498,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         from .classical import HOME_Q
         self.q_cmd = np.array(HOME_Q, float)   # the controller's commanded target: HOME + all deltas sent
         self.exp = []; self.exp_last = None; self._round_exp = None
+        self.wob_look = None
 
     def wants_image(self):
         return getattr(self, "_next_step", 0) >= len(self.survey) and not self.queue and not self.finished
@@ -461,8 +539,70 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             return None
         return min(c, key=lambda h: float(np.linalg.norm(np.asarray(h["xy"]) - xy)) if xy is not None else 0.0)
 
+    # Washer onto a standing bolt: the washer has ~2 mm play per side on the shank, but a standing bolt's surveyed
+    # xy can be off by centimetres in the wide judged scenes (3.4 cm measured), so the blind descent knocks it over.
+    # Before planning, look straight down at the bolt with the empty hand, measure it, then plan from the measurement.
+    WOB_LOOK = os.environ.get("RC_WOB_LOOK", "1") == "1"
+    LOOK_Z = 0.36
+
+    def _wob_look_motion(self, bolt_xy):
+        from .classical import Script, down_frame
+        pos = np.array([float(bolt_xy[0]), float(bolt_xy[1]), self.LOOK_Z])
+        q, ok = self.planner.ik(self.q_cmd, pos, down_frame(np.array([0, 1.0, 0])))
+        if not ok or not self.planner.safe(q):
+            return None
+        S = Script(self.planner); S.q = self.q_cmd.copy(); S.grip = 1.0
+        S.move(q); S.hold(6)
+        return list(S.actions)
+
+    def _wob_measure_and_plan(self, obs, step):
+        from .twin_plan import build_twin, imagine_goal
+        from .rcskills.inhand import estimate_part_xy
+        w, self.wob_look = self.wob_look, None
+        tr, g, pool, fixture = w["tr"], w["g"], [dict(x) for x in w["pool"]], w["fixture"]
+        q = np.asarray(obs["proprio"]["joint_pos"], float)
+        sel = select(pool, [g]); bolt = g["on"]; t0 = time.time()
+        try:
+            env0 = build_twin(sel, [g], fixture, q)
+            m, d = env0.model, env0.data; bb = env0.part_body[bolt]
+            adr = m.jnt_qposadr[m.body_jntadr[bb]]; old = d.qpos[adr:adr + 2].copy()
+            img = decode(obs["images"]["wrist"])
+            xy, inf = estimate_part_xy(m, d, bb, img, span=0.04, coarse=17, fine=9)
+            d.qpos[adr:adr + 2] = xy; import mujoco; mujoco.mj_forward(m, d)
+            xy, inf = estimate_part_xy(m, d, bb, img, span=0.006, coarse=7, fine=7)
+            shift = float(np.linalg.norm(np.asarray(xy) - old))
+            # a good look matches the bolt well (IoU 0.55-0.9); a weak match (0.38) once moved it 55 mm the wrong way.
+            # Survey errors seen are up to ~35 mm, so a larger shift is a mis-match too.
+            ok = inf["iou"] >= 0.5 and shift <= 0.045
+            print(f"[wob] step {step} bolt {bolt} looked at from above: shift {1000 * np.linalg.norm(np.asarray(xy) - old):.1f} mm "
+                  f"{inf} {'used' if ok else 'ignored (low overlap)'} {1000 * (time.time() - t0):.0f} ms", flush=True)
+            if ok:
+                for h in sel:
+                    if h["id"] == bolt:
+                        tr["bolt_fix"] = (np.asarray(h["xy"], float).copy(), np.asarray(xy, float))
+                        h["xy"] = np.asarray(xy, float)
+        except Exception:
+            traceback.print_exc()
+        tr["tries"] += 1
+        budget = max(5.0, min(25.0, self.ACT_BUDGET_S - self.t_act - 5.0))
+        try:
+            env = build_twin(sel, [g], fixture, self.q_cmd.copy())
+            rec, info = imagine_goal(env, self.survey_q, 1200 - step - 20, budget_s=budget)
+        except Exception:
+            traceback.print_exc(); rec, info = [], dict(err="twin build")
+        self.rounds.append((tr["kind"], tr["tries"], {k: info.get(k) for k in ("success", "steps", "err", "wall", "stop")}))
+        tr["last_ok"] = bool(info.get("success"))
+        print(f"[v4r] step {step} goal {g} try {tr['tries']} (after the look) -> {self.rounds[-1][2]}", flush=True)
+        if rec and not info.get("stop") and (info.get("success") or info.get("err") is None):
+            self._apply_replan(tr, info) if hasattr(self, "_apply_replan") else None
+            self._round_exp = info.get("exp")
+            return rec
+        return [(np.zeros(6), 1.0)] * 4   # nothing to run: the next round re-perceives from here
+
     def next_round(self, obs, step):
         from .twin_plan import build_twin, imagine_goal
+        if self.wob_look is not None:
+            return self._wob_measure_and_plan(obs, step)
         remaining = 1200 - step
         fixture, hyps = self.perceive(obs)
         first = self.tracks is None
@@ -470,7 +610,8 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             self.fix0 = fixture
             spec = parse(obs.get("instruction", ""))
             hyps = reinterpret(spec, hyps); self.spec = spec
-            goals = resolve_goals(obs.get("instruction", ""), hyps, fixture, map_goals(spec, hyps))
+            hp = parse_view(hyps)   # the parser must not see low-confidence look-alikes of a confident part
+            goals = resolve_goals(obs.get("instruction", ""), hp, fixture, map_goals(spec, hp))
             filled = goal_seats(obs) if self.use_net else set()
             print(f"[v5] goal-image seats {sorted(filled)}", flush=True)
             try:
@@ -479,6 +620,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 traceback.print_exc()
             base = {g["on"] for g in goals if g.get("on")}
             goals = sorted(goals, key=lambda g: 0 if g["part"] in base else 1)
+            goals = prefer_confident(goals, hyps)
             byid = {h["id"]: h for h in hyps}
             self.tracks = [dict(goal=g, kind=byid[g["part"]]["kind"], xy=np.asarray(byid[g["part"]]["xy"]),
                                 on_kind=byid[g["on"]]["kind"] if g.get("on") in byid else None,
@@ -507,7 +649,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             if tr["tries"] - tr.get("replans", 0) >= self.MAX_TRIES or remaining < 150 or self.t_act > self.ACT_BUDGET_S:
                 tr["done"] = True; self.rounds.append(("give_up", tr["kind"])); continue
             g = {k: v for k, v in tr["goal"].items() if k in ("seat", "pose")}; g["part"] = h["id"]
-            seated_on = None
+            seated_on = None; o = None
             if tr["on_kind"]:
                 o = byid.get(tr["goal"]["on"]) if first else self._find(table, tr["on_kind"], None, (h["id"],))
                 if o is None and seat and (any(k == tr["on_kind"] and st == seat for k, st, _ in self.seated)
@@ -521,6 +663,19 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                     continue
             unmoved = tr["tries"] >= 1 and float(np.linalg.norm(np.asarray(h["xy"]) - np.asarray(tr["xy"]))) < 0.01
             push = (h["id"],) if unmoved and h.get("state") in ("leaning", "standing") and "bolt" in tr["kind"] else ()
+            if g.get("on") and not g.get("seat") and o is not None and tr.get("bolt_fix") is not None:
+                old_xy, new_xy = tr["bolt_fix"]   # a later round: keep the bolt where the close look put it
+                if float(np.linalg.norm(np.asarray(o["xy"]) - old_xy)) < 0.05:
+                    o.update(xy=np.asarray(new_xy, float))
+            if (self.WOB_LOOK and g.get("on") and not g.get("seat") and o is not None and not tr.get("looked")
+                    and remaining > 400):
+                look = self._wob_look_motion(o["xy"])
+                if look:
+                    tr["looked"] = True; tr["xy"] = np.asarray(h["xy"]); tr["h"] = dict(h)
+                    pool = (table if not first else hyps) + ([seated_on] if seated_on else [])
+                    self.wob_look = dict(tr=tr, g=dict(g), pool=[dict(x) for x in pool], fixture=fixture)
+                    print(f"[v4r] step {step} goal {g}: look down at the standing bolt {o['id']} before planning", flush=True)
+                    return look
             tr["tries"] += 1; tr["xy"] = np.asarray(h["xy"]); tr["h"] = dict(h)
             try:
                 pool = (table if not first else hyps) + ([seated_on] if seated_on else [])
@@ -570,7 +725,8 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             if not self.queue and not self.finished:
                 self._round_exp = None
                 try:
-                    self.queue = list(self.next_round(obs, step))
+                    from .rcskills.inhand import policy_thread   # planning + offscreen rendering on one GL thread
+                    self.queue = list(policy_thread.submit(self.next_round, obs, step).result())
                 except Exception:
                     traceback.print_exc(); self.finished = True; self.queue = []
                 e = list(self._round_exp or [])[:len(self.queue)]

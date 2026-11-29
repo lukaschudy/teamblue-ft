@@ -85,6 +85,12 @@ def bolt_grasps(W, name, mode="mid"):
         h = np.cross(ah, UP)
         ys = [h, -h] if np.linalg.norm(h) > 0.3 else [yaw_R(k * math.pi / 4)[:, 0] for k in range(8)]
         betas = (0, 20, -20, 35, -35, 50, -50)
+        if mode == "mid" and np.linalg.norm(h) > 0.3 and abs(ah[2]) > math.sin(math.radians(20)):
+            # leaning shank: approach exactly perpendicular to the stem (tilted 90 deg - elevation from vertical),
+            # fingers closing across it; listed first, no penalty
+            zn = -unit(UP - (UP @ ah) * ah)
+            for y in (unit(h), -unit(h)):
+                gr = Grasp(g, np.column_stack([np.cross(y, zn), y, zn]), 0.5 * tp.diameter); gr.pen = 0.0; out.append(gr)
         for y in ys:
             for beta in betas:
                 gr = Grasp(g, tilt(down_frame(y), math.radians(beta)), 0.5 * tp.diameter)
@@ -1119,9 +1125,10 @@ def washer_on_bolt(r: Runner, name, bolt):
     half = 0.5 * tp.thickness; o = W._opts
     hover = o.get("washer_hover", 0.012)                            # washer underside above the tip
     wp0 = W.part_pose(name)[0]
+    held = r.held == name and getattr(r, "inhand", None) is not None   # resumed at the hover with the washer in hand
     # pick with a lift that already clears the bolt tip
     lift = max(0.10, tip[2] + hover + half + 0.03 - wp0[2])
-    for k in range(3):
+    for k in range(0 if held else 3):
         try:
             gr, _ = pick(r, name, washer_grasps(W, name), lift=lift)
             wpk = W.part_pose(name)[0]; off = gr.R.T @ (np.array([wpk[0], wpk[1], half]) - gr.palm)
@@ -1134,8 +1141,9 @@ def washer_on_bolt(r: Runner, name, bolt):
             r.log.append(str(e)); r.hold(6)
             if DEBUG: print(" ", e)
             if k == 2: raise
+    if held: gr = r.grasp
     prior = W._opts.get("washer_prior", True)
-    if prior:   # in-hand centre: jaws centre it across the fingers (y=0); its height on the table is known
+    if prior and not held:   # in-hand centre: jaws centre it across the fingers (y=0); its height on the table is known
         wpk = W.part_pose(name)[0]
         tin = gr.R.T @ (np.array([wpk[0], wpk[1], half]) - gr.palm)
         if abs(tin[1]) < o.get("washer_ycap", 0.006): tin[1] = 0.0   # else a chord grip: keep the perceived offset

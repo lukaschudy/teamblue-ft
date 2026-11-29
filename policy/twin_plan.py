@@ -29,9 +29,12 @@ def part_pose(h, fixture):
         if h["state"] == "standing":
             return np.r_[xy, part.length / 2 + 0.004], _frame([0, 0, -1.0], z_hint=(1, 0, 0))
         # leaning: head on the table at the far end, shank tilted ~55 deg up toward the fixture
-        t = math.radians(55); L = part.length
+        # head edge on the table: centre height = half the full length up the slope + the head's half width
+        # (matches the engine: M30x100 at 60 deg -> 0.063 m). The old 55 deg / +0.012 m put the bolt ~1 cm into
+        # the table, and the settle popped it upright, so every grasp was planned for a standing bolt.
+        t = math.radians(60); Lf = part.length + part.head_height
         x = np.r_[-d[:2] * math.cos(t), -math.sin(t)]   # body +x points to the head (down, away from fixture)
-        c = np.r_[xy, 0.5 * L * math.sin(t) + 0.012]
+        c = np.r_[xy, 0.5 * Lf * math.sin(t) + 0.5 * part.across_flats * math.cos(t) + 0.001]
         return c, _frame(x)
     if part.shape == "nut":
         if h["state"] == "on_edge":
@@ -81,9 +84,23 @@ def build_twin(hyps, goals, fixture, q, grip=1.0, settle_s=0.6):
     d.qpos[:n] = q; d.qvel[:n] = 0; d.ctrl[:n] = q
     env.q_cmd = np.array(q, float); env.target = np.array(q, float)
     mujoco.mj_forward(m, d)
+    init = {}
+    for h in hyps:
+        b = env.part_body[h["id"]]; j = m.body_jntadr[b]
+        init[h["id"]] = (m.jnt_qposadr[j], m.jnt_dofadr[j], d.qpos[m.jnt_qposadr[j]:m.jnt_qposadr[j] + 7].copy())
     for _ in range(int(settle_s / m.opt.timestep)):
         d.qpos[:n] = q; d.qvel[:n] = 0
         mujoco.mj_step(m, d)
+    # a leaning bolt must stay leaning: if the settle moved it far from the perceived pose (popped upright or
+    # fell flat), put it back and hold it there; planning on the wrong state gives grasps that miss
+    for h in hyps:
+        if h["state"] != "leaning":
+            continue
+        a, va, q0 = init[h["id"]]
+        tilt = abs(d.xmat[env.part_body[h["id"]]].reshape(3, 3)[2, 0])
+        if not (math.sin(math.radians(25)) < tilt < math.cos(math.radians(15))) or np.linalg.norm(d.qpos[a:a + 2] - q0[:2]) > 0.02:
+            print(f"[twin] leaning {h['id']} settled to tilt-z {tilt:.2f}: restored", flush=True)
+            d.qpos[a:a + 7] = q0; d.qvel[va:va + 6] = 0
     mujoco.mj_forward(m, d)
     return env
 
@@ -171,7 +188,7 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpo
     if stopped is not None:
         env.step = step0
         return rec, dict(success=False, steps=r.steps, err=None, wall=round(time.time() - t, 1), stop=stop, exp=exp,
-                         replan=None, checkpoint=stopped, checkpoints=cps)
+                         replan=None, checkpoint=stopped, stopped=True, checkpoints=cps)
     if r.res is not None and r.res.done and not stop:
         r.res = None; r.ignore_done = True   # the twin episode ends on success; keep stepping so the return is recorded
     try:
