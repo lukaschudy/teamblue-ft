@@ -360,6 +360,14 @@ def parse_view(hyps, sure=0.95):
     fam = lambda h: h["kind"].split("_")[0]
     keep = []
     for h in hyps:
+        # a fixed scene mark next to the fixture is read as an M24 bolt (seen at x 0.316-0.335, conf up to 0.90):
+        # parts never spawn there (the engine's spawn region starts at x ~0.334), so a detection at x < 0.345 is
+        # left out of parsing when a confident part of its family is seen elsewhere
+        if float(np.asarray(h["xy"])[0]) < 0.345 and any(fam(x) == fam(h) and x is not h and conf(x) >= 0.9
+                                                         and float(np.asarray(x["xy"])[0]) >= 0.345 for x in hyps):
+            print(f"[v4r] parse: ignoring {h['id']} ({h['kind']} at {np.round(h['xy'], 3).tolist()}, conf {conf(h):.2f}): "
+                  f"outside the part spawn region", flush=True)
+            continue
         if conf(h) < GHOST_CONF and any(fam(x) == fam(h) and x is not h and conf(x) >= sure for x in hyps):
             print(f"[v4r] parse: ignoring {h['id']} ({h['kind']} {h['state']} at {np.round(h['xy'], 3).tolist()}, "
                   f"conf {conf(h):.2f}) as a likely ghost", flush=True)
@@ -426,6 +434,7 @@ def merge_duplicates(hyps):
             return "bolt" in h["kind"] and h["state"] in up and k["state"] in up and d < 0.12
         dup = next((k for k in keep if same(k)), None)
         if dup is not None:
+            dup.setdefault("alt_xy", []).append(np.asarray(h["xy"], float).copy())   # the look may confirm it was the real one
             print(f"[v4r] merging duplicate {h['kind']} {h['state']} at {np.round(h['xy'], 3).tolist()} (conf {conf(h):.2f}) "
                   f"into the one at {np.round(dup['xy'], 3).tolist()} (conf {conf(dup):.2f})", flush=True)
             continue
@@ -562,10 +571,11 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
     # Before planning, look straight down at the bolt with the empty hand, measure it, then plan from the measurement.
     WOB_LOOK = os.environ.get("RC_WOB_LOOK", "1") == "1"
     LOOK_Z = 0.36
+    LOOK_Z2 = float(os.environ.get("RC_LOOK_Z2", "0.27"))   # second, closer look (0 disables): ~1 mm matters on an M24 head
 
-    def _wob_look_motion(self, bolt_xy):
+    def _wob_look_motion(self, bolt_xy, z=None):
         from .classical import Script, down_frame
-        pos = np.array([float(bolt_xy[0]), float(bolt_xy[1]), self.LOOK_Z])
+        pos = np.array([float(bolt_xy[0]), float(bolt_xy[1]), self.LOOK_Z if z is None else z])
         q, ok = self.planner.ik(self.q_cmd, pos, down_frame(np.array([0, 1.0, 0])))
         if not ok or not self.planner.safe(q):
             return None
@@ -585,20 +595,39 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             m, d = env0.model, env0.data; bb = env0.part_body[bolt]
             adr = m.jnt_qposadr[m.body_jntadr[bb]]; old = d.qpos[adr:adr + 2].copy()
             img = decode(obs["images"]["wrist"])
-            xy, inf = estimate_part_xy(m, d, bb, img, span=0.04, coarse=17, fine=9)
-            d.qpos[adr:adr + 2] = xy; import mujoco; mujoco.mj_forward(m, d)
-            xy, inf = estimate_part_xy(m, d, bb, img, span=0.006, coarse=7, fine=7)
+            stage = w.get("stage", 1)
+            import mujoco
+            if stage == 1:
+                xy, inf = estimate_part_xy(m, d, bb, img, span=0.07, coarse=29, fine=9)
+                d.qpos[adr:adr + 2] = xy; mujoco.mj_forward(m, d)
+            xy, inf = estimate_part_xy(m, d, bb, img, span=0.006 if stage == 1 else 0.008, coarse=7 if stage == 1 else 9, fine=7)
             shift = float(np.linalg.norm(np.asarray(xy) - old))
-            # a good look matches the bolt (IoU 0.3-0.9: an M24 shows a smaller silhouette); the one wrong match moved it 55 mm.
-            # Survey errors seen are up to ~35 mm, so a larger shift is a mis-match too.
-            ok = inf["iou"] >= 0.3 and shift <= 0.045
-            print(f"[wob] step {step} bolt {bolt} looked at from above: shift {1000 * np.linalg.norm(np.asarray(xy) - old):.1f} mm "
+            # a good match (IoU >= 0.5) is trusted up to 70 mm (a standing M24 was off 56.6 mm in a max-wide scene); a weak one
+            # (0.3-0.5: an M24 shows a small silhouette) only up to 45 mm (the one wrong match seen: IoU 0.38, 55 mm).
+            # The second, closer look only refines (<= 12 mm).
+            ok = ((inf["iou"] >= 0.5 and shift <= 0.07) or (inf["iou"] >= 0.3 and shift <= 0.045)) if stage == 1 \
+                else (inf["iou"] >= 0.3 and shift <= 0.012)
+            # corroborated: the look lands on a detection the merge folded away (the true bolt was the 0.81-conf echo,
+            # the kept 0.99 one was 5.8 cm off; the look found it at IoU 0.40): accept a weaker match then
+            alts = [a for hh in sel if hh["id"] == bolt for a in hh.get("alt_xy", [])]
+            if not ok and stage == 1 and inf["iou"] >= 0.25 and shift <= 0.07 and any(
+                    float(np.linalg.norm(np.asarray(xy) - a)) < 0.02 for a in alts):
+                ok = True; inf = dict(inf, corroborated=True)
+            print(f"[wob] step {step} bolt {bolt} look {stage}: shift {1000 * np.linalg.norm(np.asarray(xy) - old):.1f} mm "
                   f"{inf} {'used' if ok else 'ignored (low overlap)'} {1000 * (time.time() - t0):.0f} ms", flush=True)
             if ok:
-                for h in sel:
+                for h in list(sel) + list(pool):
                     if h["id"] == bolt:
-                        tr["bolt_fix"] = (np.asarray(h["xy"], float).copy(), np.asarray(xy, float))
+                        if "bolt_fix" not in tr or stage == 1:
+                            tr["bolt_fix"] = (np.asarray(h["xy"], float).copy(), np.asarray(xy, float))
+                        else:
+                            tr["bolt_fix"] = (tr["bolt_fix"][0], np.asarray(xy, float))
                         h["xy"] = np.asarray(xy, float)
+            if stage == 1 and self.LOOK_Z2 > 0 and (1200 - step) > 380:   # second, closer look at the corrected xy
+                look2 = self._wob_look_motion(np.asarray(xy if ok else old, float), z=self.LOOK_Z2)
+                if look2:
+                    self.wob_look = dict(w, pool=[dict(x) for x in pool], stage=2)
+                    return look2
         except Exception:
             traceback.print_exc()
         tr["tries"] += 1
