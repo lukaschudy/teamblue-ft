@@ -527,11 +527,9 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
     wrist survey pose, re-perceive; a goal whose part is still on the table is re-planned from the new view."""
     MAX_TRIES = 3
     ACT_BUDGET_S = 48.0
-    # looks when a part the instruction names is in no detection (palm xyz, finger direction): farther out (perception.world.
-    # SURVEY_POSES[2] with the camera on the far side; found 11 of 16 missed parts in our visibility starts), then closer in
-    # over the fixture's robot side and the pedestal, where the net missed bolts the survey camera had whole (the v2 survey
-    # pose, tool turned back, found 0 of 7 there)
-    EXTRA_LOOKS = [((0.80, -0.20, 0.50), (0, 1)), ((0.45, -0.15, 0.45), (0, 1))]
+    # looks when a part the instruction names is in no detection (palm xyz, finger direction; perception.world.SURVEY_POSES
+    # 2 and 1): farther out with the camera on the far side (8 steps), then the v2 survey pose, tool turned back (~70 steps)
+    EXTRA_LOOKS = [((0.80, -0.20, 0.50), (0, 1)), ((0.66, -0.20, 0.55), (0, -1))]
 
     def load(self):
         super().load(); self._cur = None; self.use_net = False
