@@ -346,6 +346,8 @@ LAG_TOL = float(_os.environ.get("RC_LAG_TOL", "0.05"))     # rad, real joint_pos
 LAG_LOW_Z = 0.15                                           # m, flange height counted as near contact
 LAG_CHUNK = int(_os.environ.get("RC_LAG_CHUNK", "4"))
 LAG_LOG = bool(_os.environ.get("RC_LAG_LOG"))
+CHAIN = _os.environ.get("RC_CHAIN", "1") == "1"            # next goal straight from the lift when it is safe (see _chain)
+CHAIN_DIST = float(_os.environ.get("RC_CHAIN_DIST", "0.10"))   # m, next part from the last pick and place spots
 
 
 GHOST_CONF = float(os.environ.get("RC_GHOST_CONF", "0.85"))   # below this a detection may be a ghost
@@ -619,6 +621,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
 
     def next_round(self, obs, step):
         from .twin_plan import build_twin, imagine_goal
+        self._round_t0 = time.time()
         if self.wob_look is not None:
             return self._wob_measure_and_plan(obs, step)
         remaining = 1200 - step
@@ -738,12 +741,65 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                     tr["replans"] = tr.get("replans", 0) + 1; tr["xy"] = np.asarray(info["replan"]["xy"])
                     tr["h0"] = dict(tr["h0"], xy=list(info["replan"]["xy"]), state="lying")
                 self._round_exp = info.get("exp")
+                if CHAIN and info.get("success") and not info.get("replan") and not push:
+                    try:
+                        rec, self._round_exp = self._chain(tr, h, rec, info, pool, fixture, remaining, byid, first, step)
+                    except Exception:   # never lose the planned round to a chaining error
+                        traceback.print_exc()
                 return rec
             if first:   # twin cannot plan the first goal: whole-episode v4/v2 fallback, open loop
                 self.finished = True
                 return ClassicalPolicyV4.plan(self, obs)
         self.finished = True
         return [(np.zeros(6), 1.0)] * 10
+
+    def _chain(self, tr, h, rec, info, pool, fixture, remaining, byid, first, step):
+        """After a twin success, plan the next untouched goal from the lifted pose instead of returning to the survey
+        pose and looking again. Only when the twin placed the part, the next goal is a plain seat goal whose part is a
+        confident lying/flat detection at least CHAIN_DIST from this round's pick and place spots (a part bumped or
+        dropped there is what the skipped look would catch). The final return + look still verifies every goal."""
+        from .twin_plan import build_twin, imagine_goal, set_robot_state
+        from . import twin_plan as _tp
+        exp = list(info.get("exp") or [])
+        while info.get("success") and not info.get("stop") and not info.get("replan") and info.get("lifted") is not None:
+            nxt = next((t for t in self.tracks if not t["done"] and t is not tr), None)
+            if nxt is None or nxt["tries"] or nxt["on_kind"] or not nxt["goal"].get("seat") or nxt["goal"].get("on"):
+                break
+            pool = [x for x in pool if x["id"] != h["id"] and x.get("state") != "seated"]
+            h2 = byid.get(nxt["goal"]["part"]) if first else self._find(pool, nxt["kind"], nxt["xy"], ())
+            if h2 is None or h2.get("state") not in ("lying", "flat") or float(h2.get("blob", {}).get("conf", 0.0)) < 0.95:
+                break
+            spots = [np.asarray(h["xy"], float)] + [np.asarray(v, float) for v in (info.get("placed") or {}).values()]
+            d = min(float(np.linalg.norm(np.asarray(h2["xy"], float) - c)) for c in spots)
+            if len(spots) < 2 or d < CHAIN_DIST:
+                break
+            k = int(info["k_lift"]); rem = remaining - k
+            budget = min(25.0, self.ACT_BUDGET_S - self.t_act - 5.0 - (time.time() - self._round_t0))
+            if rem < 300 or budget < 5.0:
+                break
+            g2 = {kk: v for kk, v in nxt["goal"].items() if kk in ("seat", "pose")}; g2["part"] = h2["id"]
+            try:
+                env = build_twin(select(pool, [g2]), [g2], fixture, np.asarray(info["lifted"]["target"], float))
+                set_robot_state(env, info["lifted"])
+                if g2.get("seat") == "tray":
+                    trays = [t for t in self.tracks if t["goal"].get("seat") == "tray"]
+                    _tp.TRAY_SLOT = (sum(1 for t in trays if t is not nxt and t.get("last_ok")), len(trays))
+                rec2, info2 = imagine_goal(env, self.survey_q, rem - 20, budget_s=budget)
+            except Exception:
+                traceback.print_exc(); break
+            ok = bool(rec2) and info2.get("success") and not info2.get("stop")
+            print(f"[chain] step {step} after {tr['goal']} -> {g2} from the lift (+{k} steps), {1000 * d:.0f} mm from "
+                  f"the last pick/place: {'chained' if ok else 'not chained'} "
+                  f"{ {kk: info2.get(kk) for kk in ('success', 'steps', 'err', 'wall', 'stop')} }", flush=True)
+            if not ok:
+                break
+            nxt["tries"] += 1; nxt["xy"] = np.asarray(h2["xy"]); nxt["h"] = dict(h2); nxt["last_ok"] = True
+            nxt["chained"] = True
+            self.rounds.append((nxt["kind"], nxt["tries"], {kk: info2.get(kk) for kk in ("success", "steps", "err", "wall", "stop")}))
+            rec = rec[:k] + list(rec2)   # the next twin starts in the arm state at the lift: no hold in between
+            exp = exp[:k] + list(info2.get("exp") or [])
+            tr, h, info, remaining = nxt, h2, info2, remaining - k
+        return rec, exp
 
     def act(self, obs):
         ep, step = str(obs["episode_id"]), int(obs["step"])
