@@ -3,7 +3,7 @@ import re, copy
 from .schema import BOLT_LENGTH_MM, HOLE_MM, POCKET_MM, GOAL_SIZES, canonical
 
 RANKW = {"smaller": "smallest", "smallest": "smallest", "shorter": "smallest", "shortest": "smallest", "little": "smallest",
-         "thinner": "smallest", "thinnest": "smallest", "small": "smallest", "tiniest": "smallest", "tiny": "smallest", "narrowest": "smallest", "narrower": "smallest",
+         "thinner": "smallest", "thinnest": "smallest", "small": "smallest", "tiniest": "smallest", "tiny": "smallest", "littlest": "smallest", "lesser": "smallest", "narrowest": "smallest", "narrower": "smallest",
          "larger": "largest", "largest": "largest", "longer": "largest", "longest": "largest", "bigger": "largest",
          "biggest": "largest", "big": "largest", "widest": "largest", "wider": "largest", "large": "largest", "thicker": "largest", "thickest": "largest",
          "middle-sized": "middle", "medium": "middle", "medium-sized": "middle", "mid-sized": "middle",
@@ -95,7 +95,8 @@ def _norm(t):
     t = re.sub(r"\bon the far (left|right)\b", r"on the \1", t)
     t = re.sub(r"(?:,| and| but)? leave [^;]*? (?:alone|where (?:it|they) (?:is|are)|untouched|in place|as (?:it|they) (?:is|are))\b", " ", t)
     t = re.sub(r"(?:[,;.]| and| but)?\s*\bleave\b([^.;]*)", lambda m: m.group(0) if re.search(r"\b(?:tray|hole|pocket|fixture|bore|seat)s?\b", m.group(1)) else " ", t)
-    t = re.sub(r"\b(?:the )?(\w+(?:est|er)|small|large|big|middle) and (?:the )?(\w+(?:est|er)|small|large|big|middle) (bolt|nut|washer)s?\b", r"the \1 \3 and the \2 \3", t)
+    t = re.sub(r"\b(?:the )?(\w+(?:est|er)|small|large|big|middle(?:-sized)?|medium|mid-sized|second-(?:largest|smallest)), (?:the )?(\w+(?:est|er)|small|large|big|middle(?:-sized)?|medium|mid-sized|second-(?:largest|smallest)),? and (?:the )?(\w+(?:est|er)|small|large|big|middle(?:-sized)?|medium|mid-sized|second-(?:largest|smallest)) (bolt|nut|washer)s?\b", r"the \1 \4, the \2 \4 and the \3 \4", t)
+    t = re.sub(r"\b(?:the )?(\w+(?:est|er)|small|large|big|middle(?:-sized)?) and (?:the )?(\w+(?:est|er)|small|large|big|middle(?:-sized)?) (bolt|nut|washer)s?\b", r"the \1 \3 and the \2 \3", t)
     t = re.sub(r"\b(the (?:\w+ )?(?:bolt|nut|washer)), (the (?:\w+ )?(?:bolt|nut|washer)),? and ", r"\1 and \2 and ", t)
     t = re.sub(r"(?:[,;]| and| but)? (?:ignore|don't touch|do not touch|don't move|do not move|without touching|without moving)\b[^;]*", " ", t)
     t = re.sub(r"\s*,\s*not the [^,;]*?\s*,", " ", t)
@@ -156,7 +157,9 @@ def chunk(t):
             elif w in ("standing", "upright"): d["state"] = "standing"
             elif w == "leaning": d["state"] = "leaning"
             elif w == "lying": d["state"] = "lying"
-            elif w == "middle": d["pos"] = "middle"
+            elif w == "middle":  # engine phrasings have no "middle" position (only nearer the tray/robot): a size rank
+                if head_kind in ("bolt", "nut", "washer"): d["rank"] = "middle"
+                else: d["pos"] = "middle"
             elif w.startswith("@pos="): d["pos"] = w[5:]
             elif w.startswith("@st="): d["state"] = w[4:]
             elif w in ("same", "that", "this"): d["coref"] = True
