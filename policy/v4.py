@@ -720,8 +720,8 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             stuck = "NoGrasp" in str(info.get("err")) or ("episode over" in str(info.get("err")) and not info.get("success"))
             # a failing plan that runs on and on (seen: 853-856 steps of retries around a leaning M16 by the fixture,
             # executed in full, then the step limit): do not run it, push the bolt over for real and look again
-            stuck = stuck or (LONG_FAIL > 0 and not info.get("success") and not info.get("replan")
-                              and info.get("err") is None and len(rec) > LONG_FAIL)
+            stuck = stuck or (LONG_FAIL > 0 and not info.get("success") and info.get("err") is None
+                              and len(rec) > LONG_FAIL)   # a normal lay-down round is ~150 steps
             if (stuck and h.get("state") in ("leaning", "standing") and "bolt" in tr["kind"]
                     and tr.get("real_pushes", 0) < 2):
                 # the twin finds no grasp where the bolt is (jammed against a turned fixture), or its pick/lay-down/
