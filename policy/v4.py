@@ -634,6 +634,8 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         budget = max(5.0, min(25.0, self.ACT_BUDGET_S - self.t_act - 5.0))
         try:
             env = build_twin(sel, [g], fixture, self.q_cmd.copy())
+            from . import twin_plan as _tp
+            _tp.LAST_GOAL = True
             rec, info = imagine_goal(env, self.survey_q, 1200 - step - 20, budget_s=budget)
         except Exception:
             traceback.print_exc(); rec, info = [], dict(err="twin build")
@@ -738,6 +740,8 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                     from . import twin_plan as _tp
                     trays = [t for t in self.tracks if t["goal"].get("seat") == "tray"]
                     _tp.TRAY_SLOT = (sum(1 for t in trays if t is not tr and t.get("last_ok")), len(trays))
+                from . import twin_plan as _tp
+                _tp.LAST_GOAL = not any(not t["done"] for t in self.tracks if t is not tr)
                 rec, info = imagine_goal(env, self.survey_q, remaining - 20, budget_s=budget, push_first=push)
             except Exception:
                 traceback.print_exc(); rec, info = [], dict(err="twin build")
