@@ -29,7 +29,7 @@ PICK_CAP = __import__("os").environ.get("RC_PICK_CAP", "0") == "1"   # contact s
 HEAD_ONLY = __import__("os").environ.get("RC_HEAD_ONLY", "1") == "1"   # with HEAD_GRIP: no shank fallback grasps
 PRESHAPE_Z = 0.30     # palm height to reach before closing the fingers to a grasp pre-shape
 CONTACT_VMAX = float(__import__("os").environ.get("RC_CONTACT_VMAX", "0.40"))  # m/s flange ceiling while tipping/standing a part: contact jolts the real arm past the twin's
-NUT_SERVO = __import__("os").environ.get("RC_NUT_SERVO", "1") == "1"   # servo a nut / washer over its seat axis before letting go
+NUT_SERVO = __import__("os").environ.get("RC_NUT_SERVO", "1") == "1"   # servo a nut over its pocket axis before letting go
 RESEAT = __import__("os").environ.get("RC_RESEAT", "1") == "1"   # take a bolt let go over its hole again, set it plumb
 EDGE_NUT_GRASP_SWEEP = (math.radians(-10), math.radians(10))
 
@@ -1147,7 +1147,7 @@ def washer_over_hole(r: Runner, name, seat_id):
     for k, rise in enumerate(r.W._opts.get("washer_rises", (0.003, 0.006, 0.010))):
         z = seat.top_z + 0.5 * tp.thickness + rise
         targets = [T(np.array([seat.xy[0], seat.xy[1], z]), yaw_R(k * math.pi / 6) @ Rw) for k in range(12)]
-        try: return place_pose(r, name, targets, above=0.04, servo_xy=seat.xy if r.W._opts.get("washer_servo", NUT_SERVO) else None)
+        try: return place_pose(r, name, targets, above=0.04)
         except RuntimeError:
             if k == 2: raise
 
