@@ -410,8 +410,21 @@ def merge_duplicates(hyps):
     conf = lambda h: float(h.get("blob", {}).get("conf", 1.0))
     keep = []
     for h in sorted(hyps, key=conf, reverse=True):
-        dup = next((k for k in keep if k["kind"] == h["kind"] and float(np.linalg.norm(np.asarray(k["xy"]) - np.asarray(h["xy"])))
-                    < _footprint(h["kind"], h["state"]) + _footprint(k["kind"], k["state"])), None)
+        def same(k):
+            if k["kind"] != h["kind"]:
+                return False
+            d = float(np.linalg.norm(np.asarray(k["xy"]) - np.asarray(h["xy"])))
+            if d < _footprint(h["kind"], h["state"]) + _footprint(k["kind"], k["state"]):
+                return True
+            # a faint detection right next to a confident one of the same kind is that part again, whatever state it
+            # was read in (a 0.31 'lying' echo 2 cm from a 0.85 'leaning' M16 blocked every grasp in the twin)
+            if d < 0.05 and conf(h) < 0.5 and conf(k) >= 0.8:
+                return True
+            # the kit has one bolt of each size; an upright (standing / leaning) bolt is often echoed a few cm away by
+            # perspective (an M16 seen twice 8.8 cm apart, both conf 1.0): two upright bolts of one size are one part
+            up = ("standing", "head_up", "leaning")
+            return "bolt" in h["kind"] and h["state"] in up and k["state"] in up and d < 0.12
+        dup = next((k for k in keep if same(k)), None)
         if dup is not None:
             print(f"[v4r] merging duplicate {h['kind']} {h['state']} at {np.round(h['xy'], 3).tolist()} (conf {conf(h):.2f}) "
                   f"into the one at {np.round(dup['xy'], 3).tolist()} (conf {conf(dup):.2f})", flush=True)
@@ -484,6 +497,11 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 out = net_hyps(obs, side=self.net_gpu or self.t_act < 25.0)   # CPU fallback: wrist only late on
                 if out is not None:
                     fixture, hyps, ms, self.seated = out
+                    for hh in hyps:   # a bolt can only lean on the fixture: "leaning" in the open is an upright bolt
+                        if "bolt" in hh["kind"] and hh["state"] == "leaning" and fixture_distance(hh["xy"], fixture)[0] > 0.08:
+                            print(f"[v4r] {hh['id']} {hh['kind']} read as leaning {fixture_distance(hh['xy'], fixture)[0]:.2f} m "
+                                  f"from the fixture: treated as standing", flush=True)
+                            hh["state"] = "standing"
                     hyps = merge_duplicates(hyps)
                     print(f"[v4r] net {ms:.0f} ms fixture {np.round(fixture, 4)} parts "
                           f"{[(h['kind'], h['state'], np.round(h['xy'], 3).tolist(), round(float(h.get('blob', {}).get('conf', 1.0)), 2)) for h in hyps]} seated {self.seated}", flush=True)
@@ -561,7 +579,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         w, self.wob_look = self.wob_look, None
         tr, g, pool, fixture = w["tr"], w["g"], [dict(x) for x in w["pool"]], w["fixture"]
         q = np.asarray(obs["proprio"]["joint_pos"], float)
-        sel = select(pool, [g]); bolt = g["on"]; t0 = time.time()
+        sel = select(pool, [g]); bolt = w.get("target") or g["on"]; t0 = time.time()
         try:
             env0 = build_twin(sel, [g], fixture, q)
             m, d = env0.model, env0.data; bb = env0.part_body[bolt]
@@ -663,18 +681,22 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                     continue
             unmoved = tr["tries"] >= 1 and float(np.linalg.norm(np.asarray(h["xy"]) - np.asarray(tr["xy"]))) < 0.01
             push = (h["id"],) if unmoved and h.get("state") in ("leaning", "standing") and "bolt" in tr["kind"] else ()
-            if g.get("on") and not g.get("seat") and o is not None and tr.get("bolt_fix") is not None:
+            if tr.get("bolt_fix") is not None:
                 old_xy, new_xy = tr["bolt_fix"]   # a later round: keep the bolt where the close look put it
-                if float(np.linalg.norm(np.asarray(o["xy"]) - old_xy)) < 0.05:
-                    o.update(xy=np.asarray(new_xy, float))
-            if (self.WOB_LOOK and g.get("on") and not g.get("seat") and o is not None and not tr.get("looked")
-                    and remaining > 400):
-                look = self._wob_look_motion(o["xy"])
+                tgt = o if (g.get("on") and not g.get("seat") and o is not None) else h
+                if float(np.linalg.norm(np.asarray(tgt["xy"]) - old_xy)) < 0.05:
+                    tgt.update(xy=np.asarray(new_xy, float))
+            # a standing bolt's surveyed xy is off by up to ~4 cm in the wide judged views (washer base 3.4 cm, a
+            # standing M24 to put in the tray 4.0 cm): look straight down at it before planning
+            look_tgt = o if (g.get("on") and not g.get("seat") and o is not None) else (
+                h if ("bolt" in h["kind"] and h.get("state") in ("standing", "head_up") and not g.get("on")) else None)
+            if (self.WOB_LOOK and look_tgt is not None and not tr.get("looked") and remaining > 400):
+                look = self._wob_look_motion(look_tgt["xy"])
                 if look:
                     tr["looked"] = True; tr["xy"] = np.asarray(h["xy"]); tr["h"] = dict(h)
                     pool = (table if not first else hyps) + ([seated_on] if seated_on else [])
-                    self.wob_look = dict(tr=tr, g=dict(g), pool=[dict(x) for x in pool], fixture=fixture)
-                    print(f"[v4r] step {step} goal {g}: look down at the standing bolt {o['id']} before planning", flush=True)
+                    self.wob_look = dict(tr=tr, g=dict(g), pool=[dict(x) for x in pool], fixture=fixture, target=look_tgt["id"])
+                    print(f"[v4r] step {step} goal {g}: look down at the standing bolt {look_tgt['id']} before planning", flush=True)
                     return look
             tr["tries"] += 1; tr["xy"] = np.asarray(h["xy"]); tr["h"] = dict(h)
             try:
@@ -690,6 +712,24 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 rec, info = imagine_goal(env, self.survey_q, remaining - 20, budget_s=budget, push_first=push)
             except Exception:
                 traceback.print_exc(); rec, info = [], dict(err="twin build")
+            stuck = "NoGrasp" in str(info.get("err")) or ("episode over" in str(info.get("err")) and not info.get("success"))
+            if (stuck and h.get("state") in ("leaning", "standing") and "bolt" in tr["kind"]
+                    and tr.get("real_pushes", 0) < 2):
+                # the twin finds no grasp where the bolt is (jammed against a turned fixture), or its pick/lay-down/
+                # regrasp plan runs past the episode: nothing is executed and every retry fails the same way.
+                # Push it over for real (a lying bolt has a short plan), then look again
+                try:
+                    from .twin_plan import imagine_push
+                    env2 = build_twin(sel, tg, fixture, q)
+                    rec2, info2 = imagine_push(env2, self.survey_q, h["id"])
+                except Exception:
+                    traceback.print_exc(); rec2, info2 = [], {}
+                if rec2:
+                    tr["real_pushes"] = tr.get("real_pushes", 0) + 1; tr["tries"] -= 1
+                    print(f"[v4r] step {step} goal {g}: no grasp for the {h.get('state')} bolt, pushing it over "
+                          f"({len(rec2)} steps, err {info2.get('err')}), then a fresh look", flush=True)
+                    self._round_exp = info2.get("exp")
+                    return rec2
             self.rounds.append((tr["kind"], tr["tries"], {k: info.get(k) for k in ("success", "steps", "err", "wall", "stop")}))
             tr["last_ok"] = bool(info.get("success"))
             print(f"[v4r] step {step} goal {g} try {tr['tries']} -> {self.rounds[-1][2]}", flush=True)
