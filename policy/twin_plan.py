@@ -191,9 +191,16 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpo
                          replan=None, checkpoint=stopped, stopped=True, checkpoints=cps)
     if r.res is not None and r.res.done and not stop:
         r.res = None; r.ignore_done = True   # the twin episode ends on success; keep stepping so the return is recorded
+    placed = {}
+    try:
+        placed = {g.part: [float(v) for v in env.part_pose(g.part)[0][:2]] for g in env.task.goals}
+    except Exception:
+        pass
+    k_lift = lifted = None
     try:
         try:
             p, R = r.palm(); r.goto(np.r_[p[:2], max(p[2] + 0.12, RETURN_Z)], R)   # clear the fixture before the joint move
+            k_lift, lifted = len(rec), robot_state(env)   # a chained next goal starts here, in this arm state (no return)
         except Exception:
             pass
         r.move(np.asarray(return_q, float)); r.hold(8, grip=1.0)
@@ -201,7 +208,29 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpo
         err = err or f"return: {e!r}"; print(f"[twin] return failed: {e!r}", flush=True)
     env.step = step0
     return rec, dict(success=goal_ok, steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=stop, exp=exp,
-                     replan=replan, checkpoint=cps[-1] if cps else None, checkpoints=cps)
+                     replan=replan, checkpoint=cps[-1] if cps else None, checkpoints=cps,
+                     k_lift=k_lift, lifted=lifted, placed=placed)
+
+
+def robot_state(env):
+    """The robot's full dynamic state (joints by name, actuator activations, the servo's target and lookahead
+    command): a twin built for the next goal continues from it, so its plan starts where the arm really is,
+    still settling, instead of at rest."""
+    m, d = env.model, env.data
+    joints = {m.joint(j).name: (float(d.qpos[m.jnt_qposadr[j]]), float(d.qvel[m.jnt_dofadr[j]]))
+              for j in range(m.njnt) if m.jnt_type[j] != mujoco.mjtJoint.mjJNT_FREE}
+    act = {m.actuator(a).name: float(d.act[m.actuator_actadr[a]]) for a in range(m.nu) if m.actuator_actadr[a] >= 0}
+    return dict(joints=joints, act=act, target=np.array(env.target, float), q_cmd=np.array(env.q_cmd, float))
+
+
+def set_robot_state(env, st):
+    m, d = env.model, env.data
+    for name, (qp, qv) in st["joints"].items():
+        j = m.joint(name).id; d.qpos[m.jnt_qposadr[j]] = qp; d.qvel[m.jnt_dofadr[j]] = qv
+    for name, a in st["act"].items():
+        d.act[m.actuator_actadr[m.actuator(name).id]] = a
+    env.target = np.array(st["target"], float); env.q_cmd = np.array(st["q_cmd"], float)
+    mujoco.mj_forward(m, d)
 
 
 def _hold_part(env, r, name, Tp, close_s=0.6, settle_s=0.3):
