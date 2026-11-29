@@ -571,9 +571,9 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
             d.qpos[adr:adr + 2] = xy; import mujoco; mujoco.mj_forward(m, d)
             xy, inf = estimate_part_xy(m, d, bb, img, span=0.006, coarse=7, fine=7)
             shift = float(np.linalg.norm(np.asarray(xy) - old))
-            # a good look matches the bolt well (IoU 0.55-0.9); a weak match (0.38) once moved it 55 mm the wrong way.
+            # a good look matches the bolt (IoU 0.3-0.9: an M24 shows a smaller silhouette); the one wrong match moved it 55 mm.
             # Survey errors seen are up to ~35 mm, so a larger shift is a mis-match too.
-            ok = inf["iou"] >= 0.5 and shift <= 0.045
+            ok = inf["iou"] >= 0.3 and shift <= 0.045
             print(f"[wob] step {step} bolt {bolt} looked at from above: shift {1000 * np.linalg.norm(np.asarray(xy) - old):.1f} mm "
                   f"{inf} {'used' if ok else 'ignored (low overlap)'} {1000 * (time.time() - t0):.0f} ms", flush=True)
             if ok:

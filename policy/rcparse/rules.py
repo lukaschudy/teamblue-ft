@@ -34,6 +34,10 @@ def _norm(t):
     t = re.sub(r"\buse (the washer) to cover (the [^,;]*?)(?=\s*[,;]|\s*$| then\b| and\b)", r"put \1 over \2", t)
     t = re.sub(r"\s*,?\s*(?:so|such)(?: that)? it (?:is |ends up |will be |stays )?(?:stands?|standing)(?: up| upright)?(?: on its head| head[- ]down)?\b", " upright ", t)
     t = re.sub(r"^\s*(.*?)\s*,?\s*but (?:first|before that|beforehand)\s*,?\s*(.*?)\s*$", r" \2 then \1 ", t)
+    # "the larger of the two upright bolts" -> "the larger upright bolt": the 'of the two' form lost its rank when it
+    # named the base a washer goes `on` (the parser then picked either standing bolt)
+    t = re.sub(r"\bthe ((?:smaller|smallest|larger|largest|bigger|biggest|shorter|shortest|longer|longest|thinner|thicker)) "
+               r"of the (?:two|2|three|3) ((?:standing |upright |lying |leaning )?)(bolt|nut|washer)s\b", r"the \1 \2\3", t)
     t = re.sub(r"\bsecond[- ](?:largest|biggest|longest|widest)\b", "second-largest", t)
     t = re.sub(r"\bsecond[- ](?:smallest|shortest|tiniest|narrowest)\b", "second-smallest", t)
     t = re.sub(r"\bhex(?:agonal|-shaped| shaped)?[- ](?:holes?|recess(?:es)?|sockets?|slots?)\b", "pocket", t)
