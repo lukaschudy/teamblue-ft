@@ -743,7 +743,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 self._round_exp = info.get("exp")
                 if CHAIN and info.get("success") and not info.get("replan") and not push:
                     try:
-                        rec, self._round_exp = self._chain(tr, h, rec, info, pool, fixture, remaining, byid, first, step)
+                        rec, self._round_exp = self._chain(tr, h, rec, info, pool, fixture, remaining, byid if first else {}, first, step)
                     except Exception:   # never lose the planned round to a chaining error
                         traceback.print_exc()
                 return rec
