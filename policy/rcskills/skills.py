@@ -29,6 +29,7 @@ PICK_CAP = __import__("os").environ.get("RC_PICK_CAP", "0") == "1"   # contact s
 HEAD_ONLY = __import__("os").environ.get("RC_HEAD_ONLY", "1") == "1"   # with HEAD_GRIP: no shank fallback grasps
 PRESHAPE_Z = 0.30     # palm height to reach before closing the fingers to a grasp pre-shape
 CONTACT_VMAX = float(__import__("os").environ.get("RC_CONTACT_VMAX", "0.40"))  # m/s flange ceiling while tipping/standing a part: contact jolts the real arm past the twin's
+RESEAT = __import__("os").environ.get("RC_RESEAT", "1") == "1"   # take a bolt let go over its hole again, set it plumb
 EDGE_NUT_GRASP_SWEEP = (math.radians(-10), math.radians(10))
 
 
@@ -520,7 +521,37 @@ def insert_bolt(r: Runner, name, seat, rest, on=None):
     Tp = Tt.copy(); Tp[2, 3] += rise; M = Tp @ inv(r.inhand)
     r.line(M[:3, 3], M[:3, :3], allow=(name,), vmax=o.get("ins_vmax", 0.03))
     if o.get("servo_low", False): servo(rise, it=2, tol=0.0012)
-    release(r, name, o.get("ins_back", 0.08))
+    reseat = not on and o.get("reseat", RESEAT)
+    release(r, name, o.get("reseat_back", 0.03) if reseat else o.get("ins_back", 0.08))
+    if reseat: reseat_bolt(r, name, seat)
+
+def reseat_bolt(r: Runner, name, seat):
+    """A bolt let go ~40 mm over its hole (the tilted pads keep it from going lower) lands on the 45 deg chamfer
+    tilted 1-2 deg, its tip 1-1.8 mm off the axis, and friction holds it there. Take the head again from straight
+    above, pad tips just over the top face, ease it back up off the chamfer and let it go: it settles plumb."""
+    W = r.W; o = W._opts; tp = W.part(name)
+    _, Zc = pad_for_gap(0.5 * tp.across_flats)
+    pre = pad_for_gap(tp.across_flats / math.sqrt(3.0) + o.get("reseat_open", 0.006))[0]   # corners + 6 mm a side
+    c = np.array([seat.xy[0], seat.xy[1], seat.top_z + o.get("reseat_tip", 0.002) + Zc + PAD_HALF[2]])
+    _, Rc = r.palm(); y0 = math.atan2(Rc[1, 1], Rc[0, 1])
+    for k in (0, 1, -1, 2, -2, 3):   # finger axis nearest the current one whose pads clear the neighbours
+        Rg = down_frame([math.cos(y0 + k * math.pi / 6), math.sin(y0 + k * math.pi / 6), 0.0])
+        try:
+            r.solve(c, Rg, allow=(name,)); r.solve(c + UP * 0.03, Rg, allow=(name,)); break
+        except RuntimeError:
+            continue
+    else:
+        r.log.append(f"reseat {name}: no clear pad yaw"); return
+    try:
+        r.grip = pre
+        r.goto(c + UP * 0.03, Rg, allow=(name,), via_z=0.3)
+        r.line(c, Rg, allow=(name,), vmax=0.03)
+        r.settle(); r.hold(CLOSE_STEPS, grip=0.0)   # closing, the pads drag the head ~1.5 mm down the chamfer
+        r.line(c + UP * o.get("reseat_lift", 0.002), Rg, allow=(name,), vmax=0.02); r.settle()   # unload it
+        r.hold(OPEN_STEPS, grip=pre)
+        r.line(c + UP * 0.05, Rg, allow=(name,))
+    except RuntimeError as e:
+        r.log.append(f"reseat {name}: {e}")
 
 # ---------------------------------------------------------------- reorient helpers
 def topple_nut(r: Runner, name):
