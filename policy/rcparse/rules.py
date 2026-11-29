@@ -22,6 +22,12 @@ def _norm(t):
     t = " " + t.lower().strip().rstrip(".?!") + " "
     t = t.replace("×", "x").replace("’", "'")
     t = re.sub(r"\bm(\d\d)\s*x\s*\d+\b", r"m\1", t)
+    # "the 16 mm bolt" / "16-millimetre nut": a fastener named by its nominal size (holes keep their bore in mm)
+    t = re.sub(r"\b(\d\d)[- ]?(?:mm|millimet(?:er|re)s?)[- ](bolt|nut|washer)s?\b", r"m\1 \2", t)
+    # "the nut that fits the larger bolt": a size reference to the matching bolt, not a second goal
+    t = re.sub(r"\b(nut|washer) (?:that|which) (?:fits|matches|goes (?:on|with)|belongs (?:on|to|with)) the "
+               r"(m\d\d|smaller|smallest|larger|largest|shorter|shortest|longer|longest|bigger|biggest|thinner|thicker) bolt\b",
+               r"\2 \1", t)
     t = re.sub(r"\b(?:parts|storage|parts storage) tray\b", "tray", t)
     t = re.sub(r"\b(all|each|both) of the\b", r"\1 the", t)
     t = re.sub(r"\bcover (the [^,;]*?) (?:with|using) (the washer)\b", r"put \2 over \1", t)
@@ -31,6 +37,12 @@ def _norm(t):
     t = re.sub(r"\bsecond[- ](?:largest|biggest|longest|widest)\b", "second-largest", t)
     t = re.sub(r"\bsecond[- ](?:smallest|shortest|tiniest|narrowest)\b", "second-smallest", t)
     t = re.sub(r"\bhex(?:agonal|-shaped| shaped)?[- ](?:holes?|recess(?:es)?|sockets?|slots?)\b", "pocket", t)
+    # plain synonyms: a recess is a hex pocket, a ring is a washer, a bin/box/container is the tray,
+    # "everything" / "all parts" means every part
+    t = re.sub(r"\b(?:matching |its |their |own )*recess(?:es)?\b", "pocket", t)
+    t = re.sub(r"\brings?\b", lambda m: "washers" if m.group(0).endswith("s") else "washer", t)
+    t = re.sub(r"\b(?:the )?(?:bin|box|container|basket)\b", "the tray", t)
+    t = re.sub(r"\beverything\b", "all the parts", t)
     t = re.sub(r"^\s*(?:last|lastly|finally)\s*,?\s*(.*?)\s*[.;]\s*first\s*,?\s*(.*?)\s*$", r" \2 then \1 ", t)
     t = re.sub(r"\bstart(?:ing)? with\b", "put", t)
     t = re.sub(r"(?:,\s*)?(?:and )?(?:finish|end)(?:ing)? with\b", " then put", t)

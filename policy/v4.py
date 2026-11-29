@@ -227,9 +227,13 @@ def resolve_goals(text, hyps, fixture, legacy):
                      seats={k: tuple(v.xy) for k, v in seats.items() if k != "tray"})
         goals, info = rc_resolve(spec, dets, scene)
         out = []
-        for i, (g, sg) in enumerate(zip(goals, spec["goals"])):
+        # one spec goal can expand into several engine goals ("all the nuts", "both bolts"): pair each engine goal
+        # with its own spec goal (zip with spec["goals"] dropped every expansion past the first)
+        for g, si in zip(goals, info.get("spec_index") or range(len(goals))):
+            sg = spec["goals"][si]
             d = {k: v for k, v in dict(part=g.part, seat=g.seat, on=g.on, pose=g.pose).items() if v}
-            lg = legacy[i] if i < len(legacy) else {}
+            expanded = sum(1 for x in info.get("spec_index", ()) if x == si) > 1
+            lg = legacy[si] if si < len(legacy) and not expanded else {}
             for k in ("part", "seat", "on"):
                 want = k == "part" or (k in sg) or (k == "on" and "on" in lg)
                 if want and k not in d and k in lg:
