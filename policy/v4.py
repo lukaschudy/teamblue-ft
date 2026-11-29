@@ -349,6 +349,9 @@ LAG_LOG = bool(_os.environ.get("RC_LAG_LOG"))
 CHAIN = _os.environ.get("RC_CHAIN", "1") == "1"            # next goal straight from the lift when it is safe (see _chain)
 CHAIN_DIST = float(_os.environ.get("RC_CHAIN_DIST", "0.10"))   # m, next part from the last pick and place spots
 CHAIN_RESERVE_S = float(_os.environ.get("RC_CHAIN_RESERVE", "20"))   # s of /act budget left, or no chaining
+# chained M24/M30 bolt insertions placed less precisely (gates: bore_m24 quality 0.950 -> 0.838 over 30 chained goals,
+# bore_m30 0.965 -> 0.947 over 19; hex pockets, tray and bore_m16 held or improved): those goals start from the survey
+CHAIN_SKIP_SEATS = set(filter(None, _os.environ.get("RC_CHAIN_SKIP_SEATS", "bore_m24,bore_m30").split(",")))
 LONG_FAIL = int(_os.environ.get("RC_LONG_FAIL", "400"))   # steps: a longer failing plan for an upright bolt is not run
 
 
@@ -769,7 +772,8 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         exp = list(info.get("exp") or [])
         while info.get("success") and not info.get("stop") and not info.get("replan") and info.get("lifted") is not None:
             nxt = next((t for t in self.tracks if not t["done"] and t is not tr), None)
-            if nxt is None or nxt["tries"] or nxt["on_kind"] or not nxt["goal"].get("seat") or nxt["goal"].get("on"):
+            if (nxt is None or nxt["tries"] or nxt["on_kind"] or not nxt["goal"].get("seat") or nxt["goal"].get("on")
+                    or nxt["goal"]["seat"] in CHAIN_SKIP_SEATS):
                 break
             pool = [x for x in pool if x["id"] != h["id"] and x.get("state") != "seated"]
             h2 = byid.get(nxt["goal"]["part"]) if first else self._find(pool, nxt["kind"], nxt["xy"], ())
