@@ -192,9 +192,16 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpo
                          replan=None, checkpoint=stopped, stopped=True, checkpoints=cps)
     if r.res is not None and r.res.done and not stop:
         r.res = None; r.ignore_done = True   # the twin episode ends on success; keep stepping so the return is recorded
+    placed = {}
+    try:
+        placed = {g.part: [float(v) for v in env.part_pose(g.part)[0][:2]] for g in env.task.goals}
+    except Exception:
+        pass
+    k_lift = q_lift = None
     try:
         try:
             p, R = r.palm(); r.goto(np.r_[p[:2], max(p[2] + 0.12, RETURN_Z)], R)   # clear the fixture before the joint move
+            k_lift, q_lift = len(rec), np.array(env.target, float)   # a chained next goal starts here (no return)
         except Exception:
             pass
         r.move(np.asarray(return_q, float)); r.hold(LOOK_HOLD, grip=1.0)
@@ -202,7 +209,8 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpo
         err = err or f"return: {e!r}"; print(f"[twin] return failed: {e!r}", flush=True)
     env.step = step0
     return rec, dict(success=goal_ok, steps=r.steps, err=err, wall=round(time.time() - t, 1), stop=stop, exp=exp,
-                     replan=replan, checkpoint=cps[-1] if cps else None, checkpoints=cps)
+                     replan=replan, checkpoint=cps[-1] if cps else None, checkpoints=cps,
+                     k_lift=k_lift, q_lift=q_lift, placed=placed)
 
 
 def _hold_part(env, r, name, Tp, close_s=0.6, settle_s=0.3):
