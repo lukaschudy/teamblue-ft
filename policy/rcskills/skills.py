@@ -260,6 +260,20 @@ def pick(r: Runner, name, grasps, lift=0.10, approach=0.07):
             if old is None: o.pop("speed_limit", None)
             else: o["speed_limit"] = old
 
+SMALL_SQUEEZE = float(__import__("os").environ.get("RC_SMALL_SQUEEZE", "0.004"))   # m per pad past the part face
+
+
+def hold_grip(tp, gr):
+    """Gripper command while holding. Full close (0.0) for most parts; a small nut or a thin washer squeezed at
+    full force between the fingertip links sits on a tiny, unstable contact and is ejected or slides out once the
+    carry starts (M12 nut: thrown 13 cm in one step at the lift-to-carry turn). Close only SMALL_SQUEEZE past the
+    part faces instead: a gentler hold that stays put. RC_SMALL_SQUEEZE=0 restores the full close."""
+    small = (tp.shape == "nut" and tp.across_flats <= 0.031) or (tp.shape == "washer" and tp.thickness < 0.004)
+    if not small or SMALL_SQUEEZE <= 0:
+        return 0.0
+    return max(0.0, pad_for_gap(max(gr.hw - SMALL_SQUEEZE, 0.0))[0])
+
+
 def _pick_close(r: Runner, name, gr, pi, Ri, lift):
     thin = r.W.part(name).shape == "washer"   # pads landing on a thin ring jolt the flange (speed stop)
     r.line(gr.palm, gr.R, allow=(name,), vmax=r.W._opts.get("washer_vdesc", 0.025) if thin else VMAX)
@@ -269,7 +283,7 @@ def _pick_close(r: Runner, name, gr, pi, Ri, lift):
         pl, Rl = r.palm(); r.line(pl - Rl[:, 2] * 0.06, Rl, allow=(name,))
         raise GraspSlip(f"pick {name}: part disturbed during the approach")
     if DEBUG: print(f"  pre-close {name} step {r.steps} axis {np.round(R0[:,0],2)} pos {np.round(p0,3)}")
-    r.hold(CLOSE_STEPS, grip=0.0)
+    r.hold(CLOSE_STEPS, grip=hold_grip(r.W.part(name), gr))
     p, R = r.W.part_pose(name)
     ax = 0 if r.W.part(name).shape == "bolt" else 2
     moved = math.degrees(math.acos(np.clip(abs(R0[:, ax] @ R[:, ax]), -1, 1)))
