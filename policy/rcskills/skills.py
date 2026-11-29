@@ -30,6 +30,7 @@ HEAD_ONLY = __import__("os").environ.get("RC_HEAD_ONLY", "1") == "1"   # with HE
 PRESHAPE_Z = 0.30     # palm height to reach before closing the fingers to a grasp pre-shape
 CONTACT_VMAX = float(__import__("os").environ.get("RC_CONTACT_VMAX", "0.40"))  # m/s flange ceiling while tipping/standing a part: contact jolts the real arm past the twin's
 NUT_SERVO = __import__("os").environ.get("RC_NUT_SERVO", "1") == "1"   # servo a nut over its pocket axis before letting go
+WASHER_LOW = __import__("os").environ.get("RC_WASHER_LOW", "1") == "1"   # carry a washer down a standing bolt's shank before letting go
 RESEAT = __import__("os").environ.get("RC_RESEAT", "1") == "1"   # take a bolt let go over its hole again, set it plumb
 EDGE_NUT_GRASP_SWEEP = (math.radians(-10), math.radians(10))
 
@@ -1144,12 +1145,15 @@ def washer_over_hole(r: Runner, name, seat_id):
     acquire(r, name)
     seat = r.W.seats()[seat_id]; tp = r.W.part(name)
     p, R = r.palm(); Rw = (T(p, R) @ r.inhand)[:3, :3]
-    for k, rise in enumerate(r.W._opts.get("washer_rises", (0.003, 0.006, 0.010))):
+    # Let go 0.8 mm over the face where the pads clear it: from 3 mm the washer is still falling when the
+    # engine's hold takes its first sample (at rest means under 8 cm/s), and that sample sets the quality.
+    rises = r.W._opts.get("washer_rises", (0.0008, 0.003, 0.006, 0.010))
+    for k, rise in enumerate(rises):
         z = seat.top_z + 0.5 * tp.thickness + rise
         targets = [T(np.array([seat.xy[0], seat.xy[1], z]), yaw_R(k * math.pi / 6) @ Rw) for k in range(12)]
         try: return place_pose(r, name, targets, above=0.04)
         except RuntimeError:
-            if k == 2: raise
+            if k == len(rises) - 1: raise
 
 def _settle_part(r: Runner, name, nmax=16, tol=0.0003):
     """Hold until the perceived part pose stops moving (in-hand swing has died out)."""
@@ -1187,7 +1191,7 @@ def washer_on_bolt(r: Runner, name, bolt):
         except GraspSlip as e:
             r.log.append(str(e)); r.hold(6)
             if DEBUG: print(" ", e)
-            if k == 2: raise
+            if k == len(rises) - 1: raise
     if held: gr = r.grasp
     prior = W._opts.get("washer_prior", True)
     if prior and not held:   # in-hand centre: jaws centre it across the fingers (y=0); its height on the table is known
@@ -1259,6 +1263,17 @@ def washer_on_bolt(r: Runner, name, bolt):
             if min(np.linalg.norm(cand - t) for t in tried) > 0.001 or k_sp > 40: break
         off = cand
     if not ok: raise RuntimeError("washer_on_bolt: search failed")
+    if o.get("washer_low", WASHER_LOW) and classify(W, bolt) == "standing":
+        # Let go 15 mm up the shank, the washer falls ~8 cm and lands anywhere in its 2 mm play (ideal band
+        # 0.6 mm). Carry it down the shank instead, centre it on the axis 1 mm over the bearing face, let go.
+        zt = btp.head_height + half + o.get("washer_drop", 0.001)
+        pc, Rc = r.palm(); wc = (T(pc, Rc) @ r.inhand)[:3, 3]
+        r.line(pc + np.r_[axis_xy(zt) - wc[:2], zt - wc[2]], Rc, allow=(name, bolt), vmax=o.get("washer_vlow", 0.03))
+        for _ in range(2):
+            r.settle(nmax=10); wp = W.part_pose(name)[0]; d = axis_xy(wp[2]) - wp[:2]
+            if DEBUG: print(f"  washer low step {r.steps} off {np.round(1000*d, 2)} mm z {1000*(wp[2]-zt):.1f} mm")
+            if np.linalg.norm(d) < 0.0003 or np.linalg.norm(d) > 0.004: break
+            pc, Rc = r.palm(); r.line(pc + np.r_[d, 0.0], Rc, allow=(name, bolt), vmax=0.02)
     release(r, name, o.get("washer_back", 0.08))
 
 def run_goal(r: Runner, goal):
