@@ -215,6 +215,33 @@ def check_goal_seats(goals, filled, hyps=(), seated_now=()):
     return goals
 
 
+def parser_net(text, spec, out, info, ground):
+    """Safety net for a rules spec that validates but is wrong: its goals give one part two goals, or name fewer parts
+    than the instruction does (rcparse.api.named_parts). Then ask the parser LLM (off the normal path: latency) and use
+    its goals if they have no duplicate part and fix the problem without naming more parts than the instruction."""
+    from .rcparse import api as rcp
+    parts = [g["part"] for g in out]
+    dup = len(set(parts)) < len(parts)
+    named = rcp.named_parts(text)
+    if not dup and len(parts) >= named:
+        return out, spec, info
+    try:
+        llm = rcp.parse_llm(text)
+        if llm is None:
+            print(f"[v4] parser net: rules goals={out} (dup={dup}, named={named}), no valid LLM spec", flush=True)
+            return out, spec, info
+        out2, info2 = ground(llm)
+        p2 = [g["part"] for g in out2]
+        ok = (len(set(p2)) == len(p2) and (not named or len(p2) <= named)
+              and (len(p2) > len(set(parts)) or (dup and len(p2) >= len(set(parts)))))
+        print(f"[v4] parser net: rules goals={out} (dup={dup}, named={named}) llm goals={out2} -> {'llm' if ok else 'rules'}",
+              flush=True)
+        return (out2, llm, info2) if ok else (out, spec, info)
+    except Exception:
+        traceback.print_exc()
+        return out, spec, info
+
+
 def resolve_goals(text, hyps, fixture, legacy):
     """New parser (rcparse) grounded on perceived parts; missing slots fall back to the legacy mapping."""
     try:
@@ -225,21 +252,28 @@ def resolve_goals(text, hyps, fixture, legacy):
         seats = seats_for(FIXTURE_SPEC, FixturePose(*fixture))
         scene = dict(tray_xy=tuple(seats["tray"].xy), fixture_xy=tuple(fixture[:2]),
                      seats={k: tuple(v.xy) for k, v in seats.items() if k != "tray"})
-        goals, info = rc_resolve(spec, dets, scene)
-        out = []
-        # one spec goal can expand into several engine goals ("all the nuts", "both bolts"): pair each engine goal
-        # with its own spec goal (zip with spec["goals"] dropped every expansion past the first)
-        for g, si in zip(goals, info.get("spec_index") or range(len(goals))):
-            sg = spec["goals"][si]
-            d = {k: v for k, v in dict(part=g.part, seat=g.seat, on=g.on, pose=g.pose).items() if v}
-            expanded = sum(1 for x in info.get("spec_index", ()) if x == si) > 1
-            lg = legacy[si] if si < len(legacy) and not expanded else {}
-            for k in ("part", "seat", "on"):
-                want = k == "part" or (k in sg) or (k == "on" and "on" in lg)
-                if want and k not in d and k in lg:
-                    d[k] = lg[k]
-            if "part" in d and ("seat" in d or "on" in d):
-                out.append(d)
+
+        def ground(spec):
+            goals, info = rc_resolve(spec, dets, scene)
+            out = []
+            # one spec goal can expand into several engine goals ("all the nuts", "both bolts"): pair each engine goal
+            # with its own spec goal (zip with spec["goals"] dropped every expansion past the first)
+            for g, si in zip(goals, info.get("spec_index") or range(len(goals))):
+                sg = spec["goals"][si]
+                d = {k: v for k, v in dict(part=g.part, seat=g.seat, on=g.on, pose=g.pose).items() if v}
+                expanded = sum(1 for x in info.get("spec_index", ()) if x == si) > 1
+                lg = legacy[si] if si < len(legacy) and not expanded else {}
+                for k in ("part", "seat", "on"):
+                    want = k == "part" or (k in sg) or (k == "on" and "on" in lg)
+                    if want and k not in d and k in lg:
+                        d[k] = lg[k]
+                if "part" in d and ("seat" in d or "on" in d):
+                    out.append(d)
+            return out, info
+
+        out, info = ground(spec)
+        if spec.get("source") == "rules":
+            out, spec, info = parser_net(text, spec, out, info, ground)
         print(f"[v4] rcparse {spec.get('source')} goals={out} info={info}", flush=True)
         return out or legacy
     except Exception:

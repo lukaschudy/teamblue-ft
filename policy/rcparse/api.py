@@ -1,5 +1,5 @@
 """Entry points: parse(text) -> spec; resolve(spec, dets, scene) -> engine Goals; parse_legacy(text) -> old parse.py format."""
-import os
+import copy, os, re
 from dataclasses import dataclass
 from . import rules, validate, resolver
 from .schema import canonical, GOAL_SIZES
@@ -20,18 +20,60 @@ def _get_llm():
                 print(f"[rcparse] LLM fallback unavailable: {e}", flush=True)
     return _llm or None
 
+_llm_specs = {}
+
+def parse_llm(text):
+    """The constrained LLM's spec for `text` if the LLM is loaded and the spec passes the engine's goal rules, else None.
+    Cached per text: the policy resolves goals again every round."""
+    if text not in _llm_specs:
+        out = None
+        if (llm := _get_llm()) is not None and (out := llm.parse(text)):
+            out = canonical(out)
+            out = None if validate.errors(out) else {**out, "source": "llm"}
+        _llm_specs[text] = out
+    return copy.deepcopy(_llm_specs[text])
+
 def parse(text, use_llm=True):
     """Rules first; if their spec breaks the engine's goal rules, try the constrained LLM; keep whichever is valid."""
     spec = rules.parse(text); spec["source"] = "rules"
     errs = validate.errors(spec)
-    if errs and use_llm and (llm := _get_llm()) is not None:
-        out = llm.parse(text)
-        if out:
-            out = canonical(out)
-            if not validate.errors(out):
-                out["source"] = "llm"; return out
+    if errs and use_llm and (out := parse_llm(text)) is not None:
+        return out
     spec["errors"] = errs
     return spec
+
+_NOUN = r"(?:bolt|nut|washer)"
+_MOD = r"(?:smallest|smaller|littlest|little|small|tiniest|tiny|shortest|shorter|thinnest|thinner|narrowest|narrower|lesser|"\
+       r"largest|larger|biggest|bigger|big|large|longest|longer|widest|wider|thickest|thicker|middle|medium|mid-sized|"\
+       r"middle-sized|medium-sized|second[- ]\w+|m\d\d|\d+ ?mm(?: long)?)"
+# a part noun right after one of these words (and its article/modifiers) is a reference, not a part that gets a goal
+_REF = r"(?:through|on|onto|over|into|in|under|beneath|for|fits?|fitting|match(?:es)?|matching|of|to|than|near|nearer|"\
+       r"nearest|closer|closest|farther|farthest|further|furthest|next|beside|by|from|with|holds?|holding|that|this|same|said)"
+
+def named_parts(text):
+    """Lower bound on how many parts the instruction gives a goal, counted independently of the rule grammar (for the
+    parser safety net). 0 when it cannot tell ("all", "each", "every", "everything"). Counts part nouns that are not
+    references ("through the washer", "the hole that matches the bolt", "nearer the nut", "that bolt"), "both/two X" as
+    2, "three X" as 3, a modifier list "the smallest, the middle and the largest bolt" as one per modifier, and
+    "the other one" / "the larger one" as 1. Parts the instruction says to leave alone are dropped first."""
+    t = " " + text.lower().replace("’", "'") + " "
+    if re.search(r"\b(?:all|each|every|everything|any)\b", t): return 0
+    t = re.sub(r"\b(?:leave|ignore|don't|do not|without|not|except|but not)\b[^.;]*", " ", t)
+    n, counted = 0, False
+    np_re = (rf"(?P<of>\b{_MOD}\s+(?:one\s+)?of\s+(?:the\s+)?(?:two|three|2|3)\s+(?:\w+\s+)?{_NOUN}s\b)"
+             rf"|(?:\b(?P<num>both|two|three)\s+(?:of\s+the\s+)?(?:{_MOD}\s+)*{_NOUN}s\b"
+             rf"|(?P<list>(?:(?:the\s+)?{_MOD}\s*(?:,\s*|\s+and\s+|,\s*and\s+))+(?:the\s+)?{_MOD}\s+{_NOUN}s?\b)"
+             rf"|(?:\b(?:the|a|an)\s+)?(?:(?:{_MOD}|standing|upright|lying|leaning|hex|other)\s+)*(?:{_NOUN}(?!'s)\b|(?<=other )one\b|(?<=[a-z]er )one\b|(?<=[a-z]est )one\b))")
+    for m in re.finditer(np_re, t):
+        before = t[:m.start()].split()
+        while before and before[-1] in ("the", "a", "an"): before.pop()
+        if before and re.fullmatch(_REF, before[-1]): continue
+        if m.group("of"): n += 1
+        elif m.group("num"): n += {"both": 2, "two": 2, "three": 3}[m.group("num")]; counted = True
+        elif counted and m.group(0).endswith("one"): continue   # "both bolts, the smaller one before the larger one"
+        elif m.group("list"): n += len(re.findall(rf"(?<![\w-]){_MOD}(?![\w-])", m.group("list")))
+        else: n += 1
+    return n
 
 @dataclass(frozen=True)
 class Goal:
