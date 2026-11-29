@@ -346,6 +346,9 @@ LAG_TOL = float(_os.environ.get("RC_LAG_TOL", "0.05"))     # rad, real joint_pos
 LAG_LOW_Z = 0.15                                           # m, flange height counted as near contact
 LAG_CHUNK = int(_os.environ.get("RC_LAG_CHUNK", "4"))
 LAG_LOG = bool(_os.environ.get("RC_LAG_LOG"))
+LAY_LOOK = _os.environ.get("RC_LAY_LOOK", "1") == "1"      # after a lay-down: look down at the bolt, not the survey
+LAY_IOU = float(_os.environ.get("RC_LAY_IOU", "0.4"))       # silhouette overlap needed to trust that look
+LAY_SHIFT = float(_os.environ.get("RC_LAY_SHIFT", "0.03"))   # m: a larger correction is a mis-match
 CHAIN = _os.environ.get("RC_CHAIN", "1") == "1"            # next goal straight from the lift when it is safe (see _chain)
 CHAIN_DIST = float(_os.environ.get("RC_CHAIN_DIST", "0.10"))   # m, next part from the last pick and place spots
 
@@ -518,7 +521,7 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         from .classical import HOME_Q
         self.q_cmd = np.array(HOME_Q, float)   # the controller's commanded target: HOME + all deltas sent
         self.exp = []; self.exp_last = None; self._round_exp = None
-        self.wob_look = None
+        self.wob_look = None; self.lay_look = None
 
     def wants_image(self):
         return getattr(self, "_next_step", 0) >= len(self.survey) and not self.queue and not self.finished
@@ -624,6 +627,8 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
         self._round_t0 = time.time()
         if self.wob_look is not None:
             return self._wob_measure_and_plan(obs, step)
+        if getattr(self, "lay_look", None) is not None:
+            return self._lay_measure_and_plan(obs, step)
         remaining = 1200 - step
         fixture, hyps = self.perceive(obs)
         first = self.tracks is None
@@ -740,6 +745,13 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 if info.get("replan") and tr.get("replans", 0) < 2:   # regrasp split: look again where it was laid
                     tr["replans"] = tr.get("replans", 0) + 1; tr["xy"] = np.asarray(info["replan"]["xy"])
                     tr["h0"] = dict(tr["h0"], xy=list(info["replan"]["xy"]), state="lying")
+                    if LAY_LOOK and remaining > 400:
+                        try:
+                            look = self._lay_look(tr, g, rec, info, pool, fixture, step)
+                        except Exception:
+                            traceback.print_exc(); look = None
+                        if look is not None:
+                            return look
                 self._round_exp = info.get("exp")
                 if CHAIN and info.get("success") and not info.get("replan") and not push:
                     try:
@@ -752,6 +764,96 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                 return ClassicalPolicyV4.plan(self, obs)
         self.finished = True
         return [(np.zeros(6), 1.0)] * 10
+
+    def _lay_look(self, tr, g, rec, info, pool, fixture, step):
+        """A bolt laid down for a regrasp: execute up to the lay-down, then go straight up over it and look down
+        (instead of the lift + return to the survey pose + full look + flight back). None: plan as before."""
+        from .classical import Script, down_frame
+        rp = info["replan"]; k = int(rp["k"]); q_end = np.asarray(rp["q"], float)
+        S = Script(self.planner); S.q = q_end.copy(); S.grip = 1.0
+        p, R = self.planner.fk(q_end)
+        q_up, ok = self.planner.ik(q_end, p + np.array([0, 0, 0.12]), R)   # clear the laid bolt before turning
+        if not ok or not self.planner.safe(q_up):
+            return None
+        S.move(q_up)
+        q_look, ok = self.planner.ik(S.q, np.array([rp["xy"][0], rp["xy"][1], self.LOOK_Z]), down_frame(np.array([0, 1.0, 0])))
+        if not ok or not self.planner.safe(q_look):
+            return None
+        S.move(q_look); S.hold(8)
+        self.lay_look = dict(tr=tr, g=dict(g), pool=[dict(x) for x in pool], fixture=fixture, laid=dict(rp))
+        self._round_exp = list((info.get("exp") or [])[:k]) + [None] * len(S.actions)
+        print(f"[lay] step {step} goal {g}: laid down for a regrasp, looking down at it from above "
+              f"({k} + {len(S.actions)} steps) instead of the survey return", flush=True)
+        return list(rec[:k]) + list(S.actions)
+
+    def _lay_measure_and_plan(self, obs, step):
+        """Measure the laid bolt's xy in the downward wrist view (render-and-compare, as for a standing bolt) and plan
+        the regrasp from here; a poor match goes back to the survey pose for the usual full look."""
+        from .twin_plan import build_twin, imagine_goal
+        from .rcskills.inhand import estimate_part_xy
+        from .classical import Script
+        w, self.lay_look = self.lay_look, None
+        tr, g, fixture, rp = w["tr"], w["g"], w["fixture"], w["laid"]
+        ax = np.asarray(rp["axis"][:2], float); ax = ax / max(float(np.linalg.norm(ax)), 1e-6)
+        pool = [dict(x) for x in w["pool"] if x.get("state") != "seated" or x["id"] != g["part"]]
+        for x in pool:
+            if x["id"] == g["part"]:
+                x.update(state="lying", xy=np.asarray(rp["xy"], float), dir=ax, yaw=float(math.atan2(ax[1], ax[0])))
+        sel = select(pool, [g]); q = np.asarray(obs["proprio"]["joint_pos"], float); t0 = time.time(); ok = False
+        try:
+            tg = [dict(part=x["id"], seat=x["seat"]) for x in sel if x.get("state") == "seated"] + [g]
+            env0 = build_twin(sel, tg, fixture, q)
+            m, d = env0.model, env0.data; bb = env0.part_body[g["part"]]
+            adr = m.jnt_qposadr[m.body_jntadr[bb]]; old = d.qpos[adr:adr + 2].copy()
+            img = decode(obs["images"]["wrist"])
+            xy, inf = estimate_part_xy(m, d, bb, img, span=0.04, coarse=17, fine=9)
+            d.qpos[adr:adr + 2] = xy; import mujoco; mujoco.mj_forward(m, d)
+            xy, inf = estimate_part_xy(m, d, bb, img, span=0.006, coarse=7, fine=7)
+            shift = float(np.linalg.norm(np.asarray(xy) - old))
+            ok = inf["iou"] >= LAY_IOU and shift <= LAY_SHIFT
+            print(f"[lay] step {step} laid {g['part']} looked at from above: shift {1000 * shift:.1f} mm {inf} "
+                  f"{'used' if ok else 'rejected: back to the survey look'} {1000 * (time.time() - t0):.0f} ms", flush=True)
+            if ok:
+                for x in sel:
+                    if x["id"] == g["part"]:
+                        x["xy"] = np.asarray(xy, float)
+        except Exception:
+            traceback.print_exc()
+        if not ok:   # the usual way: survey pose, full look, re-plan (the track keeps the laid position)
+            S = Script(self.planner); S.q = self.q_cmd.copy(); S.grip = 1.0
+            S.move(np.asarray(self.survey_q, float)); S.hold(8)
+            return list(S.actions)
+        h = next(x for x in sel if x["id"] == g["part"])
+        tr["tries"] += 1; tr["xy"] = np.asarray(h["xy"]); tr["h"] = dict(h)
+        budget = max(5.0, min(25.0, self.ACT_BUDGET_S - self.t_act - 5.0))
+        try:
+            tg = [dict(part=x["id"], seat=x["seat"]) for x in sel if x.get("state") == "seated"] + [g]
+            env = build_twin(sel, tg, fixture, self.q_cmd.copy())
+            if g.get("seat") == "tray":
+                from . import twin_plan as _tp
+                trays = [t for t in self.tracks if t["goal"].get("seat") == "tray"]
+                _tp.TRAY_SLOT = (sum(1 for t in trays if t is not tr and t.get("last_ok")), len(trays))
+            rec, info = imagine_goal(env, self.survey_q, 1200 - step - 20, budget_s=budget)
+        except Exception:
+            traceback.print_exc(); rec, info = [], dict(err="twin build")
+        self.rounds.append((tr["kind"], tr["tries"], {k: info.get(k) for k in ("success", "steps", "err", "wall", "stop")}))
+        tr["last_ok"] = bool(info.get("success"))
+        print(f"[v4r] step {step} goal {g} try {tr['tries']} (after the lay look) -> {self.rounds[-1][2]}", flush=True)
+        if rec and not info.get("stop") and (info.get("success") or info.get("err") is None):
+            if info.get("replan") and tr.get("replans", 0) < 2:
+                tr["replans"] = tr.get("replans", 0) + 1; tr["xy"] = np.asarray(info["replan"]["xy"])
+                tr["h0"] = dict(tr["h0"], xy=list(info["replan"]["xy"]), state="lying")
+            self._round_exp = info.get("exp")
+            if CHAIN and info.get("success") and not info.get("replan"):
+                try:
+                    rec, self._round_exp = self._chain(tr, h, rec, info, sel + [x for x in pool if x not in sel],
+                                                       fixture, 1200 - step, {}, False, step)
+                except Exception:
+                    traceback.print_exc()
+            return rec
+        S = Script(self.planner); S.q = self.q_cmd.copy(); S.grip = 1.0   # nothing to run: survey look as before
+        S.move(np.asarray(self.survey_q, float)); S.hold(8)
+        return list(S.actions)
 
     def _chain(self, tr, h, rec, info, pool, fixture, remaining, byid, first, step):
         """After a twin success, plan the next untouched goal from the lifted pose instead of returning to the survey

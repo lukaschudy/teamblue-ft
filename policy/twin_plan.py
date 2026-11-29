@@ -181,7 +181,9 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpo
     except skills.Checkpoint as e:   # stop recording at the hover: the caller looks, measures, then finishes
         stopped = cps[-1]
     except skills.Replan as e:   # bolt laid down for a regrasp: execute up to here, re-perceive, plan the rest
-        replan = dict(name=e.name, xy=[float(v) for v in env.part_pose(e.name)[0][:2]])
+        pp, Rp = env.part_pose(e.name)
+        replan = dict(name=e.name, xy=[float(v) for v in pp[:2]], axis=[float(v) for v in Rp[:, 0]],
+                      k=len(rec), q=np.array(env.target, float))   # rec[:k] lays it down; q: the arm's target there
     except Exception as e:
         err = repr(e)
     goal_ok = bool(r.res and r.res.success); stop = env.protective_stop
