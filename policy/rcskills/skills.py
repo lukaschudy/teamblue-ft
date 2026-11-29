@@ -29,6 +29,7 @@ PICK_CAP = __import__("os").environ.get("RC_PICK_CAP", "0") == "1"   # contact s
 HEAD_ONLY = __import__("os").environ.get("RC_HEAD_ONLY", "1") == "1"   # with HEAD_GRIP: no shank fallback grasps
 PRESHAPE_Z = 0.30     # palm height to reach before closing the fingers to a grasp pre-shape
 CONTACT_VMAX = float(__import__("os").environ.get("RC_CONTACT_VMAX", "0.40"))  # m/s flange ceiling while tipping/standing a part: contact jolts the real arm past the twin's
+EDGE_NUT_GRASP_SWEEP = (math.radians(-10), math.radians(10))
 
 
 def contact_capped(fn):
@@ -46,14 +47,14 @@ def contact_capped(fn):
     return run
 
 class Grasp:
-    def __init__(self, g, R, hw, u=0.0, margin=0.012, table=True):
+    def __init__(self, g, R, hw, u=0.0, margin=0.012, table=True, table_clearance=TIP_CLEAR):
         self.g, self.R, self.hw, self.u, self.margin = np.asarray(g, float), R, hw, u, margin
         self.pre, Zo = pad_for_gap(hw + margin)
         _, Zc = pad_for_gap(max(hw - 0.002, 0.0))
         self.palm = self.g - R[:, 2] * (Zc + u)
         if table:   # closed pad tip (lowest pad corner) above the table
             low = self._lowest(self.palm, Zc)
-            if low < TIP_CLEAR: self.palm = self.palm + UP * (TIP_CLEAR - low)
+            if low < table_clearance: self.palm = self.palm + UP * (table_clearance - low)
         self.Zc = Zc; self.pen = 0.0
     def _lowest(self, palm, Zc):
         R = self.R; c = palm + R[:, 2] * Zc
@@ -113,17 +114,19 @@ def bolt_grasps(W, name, mode="mid"):
             gr = Grasp(g, Rt, 0.5 * tp.diameter); gr.pen = 0.003 * abs(beta - 45); out.append(gr)
     return out
 
-def nut_grasps(W, name):
+def nut_grasps(W, name, edge_yaw=0.0):
     tp = W.part(name); p, R = W.part_pose(name)
     if abs(R[2, 2]) > 0.8:   # flat: squeeze opposite flats (body ±x rotated by k*60)
         return [Grasp(p, down_frame(rot_axis(R[:, 2], k * math.pi / 3) @ R[:, 0]), 0.5 * tp.across_flats)
                 for k in range(6)]
-    ax = R[:, 2]             # on edge: squeeze the faces
+    ax = rot_axis(UP, edge_yaw) @ R[:, 2]  # on edge: squeeze the faces
     return [Grasp(p, down_frame(s * ax), 0.5 * tp.thickness) for s in (1, -1)]
 
 def washer_grasps(W, name):
     tp = W.part(name); p, R = W.part_pose(name)
-    return [Grasp(p, down_frame(yaw_R(k * math.pi / 6)[:, 0]), 0.5 * tp.outer_diameter, margin=0.01) for k in range(12)]
+    table_clearance = -0.2 * tp.thickness if tp.thickness < 0.004 else TIP_CLEAR
+    return [Grasp(p, down_frame(yaw_R(k * math.pi / 6)[:, 0]), 0.5 * tp.outer_diameter,
+                  margin=0.01, table_clearance=table_clearance) for k in range(12)]
 
 # ---------------------------------------------------------------- pick
 class GraspSlip(RuntimeError): pass
@@ -735,19 +738,23 @@ def acquire(r: Runner, name, want="any", tries=3):
     """_acquire with re-planning from the new state when a grasp slips or a topple leaves the part tilted."""
     if r.held == name and getattr(r, "inhand", None) is not None:   # resumed from a hover with the part in hand
         return r.grasp, r.inhand
-    k = pushes = 0
+    k = pushes = edge_attempt = 0; edge_yaw = 0.0
     while True:
-        try: return _acquire(r, name, want)
+        try: return _acquire(r, name, want, edge_yaw)
         except GraspSlip as e:
             r.log.append(str(e)); r.hold(6); k += 1
             if k >= tries: raise
+            tp = r.W.part(name)
+            if (want != "flat" and tp.shape == "nut" and tp.across_flats <= 0.024
+                    and classify(r.W, name) == "on_edge" and edge_attempt < len(EDGE_NUT_GRASP_SWEEP)):
+                edge_yaw = EDGE_NUT_GRASP_SWEEP[edge_attempt]; edge_attempt += 1
         except NoGrasp as e:
             r.log.append(str(e)); pushes += 1
             if pushes > r.W._opts.get("max_push", 2): raise
             p = r.W.part_pose(name)[0]
             push_over(r, name, dist=0.07 + 0.04 * (pushes - 1) + (0.04 if edge_pen(p[:2]) > 0 else 0.0))
 
-def _acquire(r: Runner, name, want="any"):
+def _acquire(r: Runner, name, want="any", edge_yaw=0.0):
     """Pick `name` from whatever start state. want: any | head_up | head_down (bolt in-hand orientation
     needed by the next placement). Handles topple / lay-down regrasps."""
     W = r.W; tp = W.part(name); st = classify(W, name)
@@ -758,7 +765,7 @@ def _acquire(r: Runner, name, want="any"):
                 (topple_nut if W._opts.get("topple") else tip_nut)(r, name)
                 if classify(W, name) != "on_edge": break
             else: raise RuntimeError("topple failed")
-        return pick(r, name, nut_grasps(W, name))
+        return pick(r, name, nut_grasps(W, name, edge_yaw))
     if want == "any": return pick(r, name, bolt_grasps(W, name, "mid"))
     if st == "standing" and want == "head_down": return pick(r, name, bolt_grasps(W, name, "top"))
     if st == "standing" and want == "head_up" and tp.length < 0.07 and W._opts.get("topple_bolt", True):

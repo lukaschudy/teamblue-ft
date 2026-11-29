@@ -80,7 +80,8 @@ def _expand(spec, dets, scene):
         ref = g["part"]
         if ref.get("quant") == "all":
             base = {k: v for k, v in ref.items() if k != "quant"}
-            c = [d for d in dets if (d["kind"] == base["kind"] or base["kind"] == "part") and _goal(d)
+            tray = g.get("seat", {}).get("kind") == "tray"
+            c = [d for d in dets if (d["kind"] == base["kind"] or base["kind"] == "part") and (tray or _goal(d))
                  and (not base.get("size") or d["size"] == base["size"]) and (not base.get("state") or d.get("state") == base["state"])]
             if g.get("seat", {}).get("kind") == "hole": c = [d for d in c if d["kind"] == "bolt"]
             if g.get("seat", {}).get("kind") == "hex_pocket": c = [d for d in c if d["kind"] == "nut"]
