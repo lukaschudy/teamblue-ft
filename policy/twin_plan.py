@@ -141,6 +141,8 @@ def imagine_goal(env, return_q, max_steps, budget_s=20.0, push_first=(), checkpo
     def step(a):
         if time.time() - t > budget_s:
             raise StopIteration("imagination budget")
+        if getattr(env, "_dry", False):   # twin-only step (fingers pre-shaping while the real arm already moves)
+            return step0(a)
         rec.append((np.asarray(a.values, float).copy(), float(a.gripper)))
         try:
             return step0(a)

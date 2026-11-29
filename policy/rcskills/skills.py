@@ -211,9 +211,23 @@ def wait_fingers(r: Runner, nmax=14, tol=0.02):
         if i and np.abs(r.env.data.qvel[dofs]).max() < tol: break
         r.hold(1)
 
+FREE_PRESHAPE = __import__("os").environ.get("RC_FREE_PRESHAPE", "1") == "1"
+FREE_PRESHAPE_Z = 0.30   # m palm height: from here the first steps of any reach are in free space
+
+
 def reach(r: Runner, qg, allow=(), high_z=0.30):
     """Empty-hand joint move to qg; via lifted poses when the direct path hits the fixture or parts."""
-    wait_fingers(r)   # plan with the pads where they will be (closing pads reach ~2 cm lower)
+    d = r.env.data
+    if (FREE_PRESHAPE and r.palm()[0][2] >= FREE_PRESHAPE_Z and np.abs(d.qpos[:6] - r.q).max() < 0.006
+            and np.abs(d.qvel[:6]).max() < 0.05):
+        # high in free space with the arm at rest (a round's start at the survey pose): the twin lets the fingers
+        # pre-shape before it plans (pads ~2 cm lower), but those steps are not recorded, so the real arm starts
+        # moving at once and its fingers finish pre-shaping on the way, long before anything is near them
+        r.env._dry = True
+        try: wait_fingers(r)
+        finally: r.env._dry = False
+    else:
+        wait_fingers(r)   # plan with the pads where they will be (closing pads reach ~2 cm lower)
     r.P.sync()
     if r.P.path_free(r.q, qg, allow, step=0.02): r.move(qg); return
     pg, Rg = r.palm(qg); p0, R0 = r.palm()
