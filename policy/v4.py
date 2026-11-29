@@ -392,16 +392,36 @@ LAG_LOG = bool(_os.environ.get("RC_LAG_LOG"))
 GHOST_CONF = float(os.environ.get("RC_GHOST_CONF", "0.85"))   # below this a detection may be a ghost
 
 
-def parse_view(hyps, sure=0.95):
+def sized_families(text):
+    """Families (bolt / nut / washer) the instruction picks by size: a rank ("the larger bolt", "the middle nut") or a
+    size ("the M24 bolt"). There every real part of the family counts, so parse_view must not drop one for a confident
+    part of another size: in our evals 103 of its 134 drops were a real part of that kind (e.g. the M30 bolt at conf
+    0.79, so "the largest bolt" became the M24)."""
+    try:
+        spec = rc_parse(text)
+    except Exception:
+        traceback.print_exc()
+        return set()
+    fams = set()
+    for g in spec.get("goals", ()):
+        for ref in (g.get("part"), g.get("on"), (g.get("seat") or {}).get("for")):
+            if ref and (ref.get("rank") or ref.get("size")):
+                fams |= {"bolt", "nut", "washer"} if ref.get("kind") == "part" else {ref.get("kind")}
+    return fams
+
+
+def parse_view(hyps, sure=0.95, sized=()):
     """Hypotheses the instruction is resolved against: drop a low-confidence detection (< GHOST_CONF) when a
     confident one (>= sure) of the same family (bolt / nut / washer) exists. A ghost bolt (e.g. a scene
     artifact read as an M24) otherwise makes "the bolt" ambiguous and the parser drops that goal. The
-    dropped ones stay in the twin as obstacles."""
+    dropped ones stay in the twin as obstacles. In a family the instruction picks by size (`sized`), only a
+    confident part of the same size makes a detection a ghost."""
     conf = lambda h: float(h.get("blob", {}).get("conf", 1.0))
     fam = lambda h: h["kind"].split("_")[0]
     keep = []
     for h in hyps:
-        if conf(h) < GHOST_CONF and any(fam(x) == fam(h) and x is not h and conf(x) >= sure for x in hyps):
+        same = (lambda x: x["kind"] == h["kind"]) if fam(h) in sized else (lambda x: fam(x) == fam(h))
+        if conf(h) < GHOST_CONF and any(same(x) and x is not h and conf(x) >= sure for x in hyps):
             print(f"[v4r] parse: ignoring {h['id']} ({h['kind']} {h['state']} at {np.round(h['xy'], 3).tolist()}, "
                   f"conf {conf(h):.2f}) as a likely ghost", flush=True)
             continue
@@ -728,7 +748,8 @@ class ClassicalPolicyV4R(ClassicalPolicyV4):
                       f"{[(h['kind'], h['state'], np.round(h['xy'], 3).tolist()) for h in hyps]}", flush=True)
             spec = parse(obs.get("instruction", ""))
             hyps = reinterpret(spec, hyps); self.spec = spec
-            hp = parse_view(hyps)   # the parser must not see low-confidence look-alikes of a confident part
+            # the parser must not see low-confidence look-alikes of a confident part
+            hp = parse_view(hyps, sized=sized_families(obs.get("instruction", "")))
             goals = resolve_goals(obs.get("instruction", ""), hp, fixture, map_goals(spec, hp))
             absent = list(LAST_RESOLVE["absent"])
             if (absent and len(self.looks) < len(getattr(self, "extra_looks", ())) and remaining > 600
